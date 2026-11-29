@@ -185,6 +185,17 @@ impl ClosedSubtreeChanges {
     pub fn none_woke(&self) -> bool {
         self.woken.is_empty()
     }
+
+    /// The closed nodes walked beneath this frame, and the nodes that opened.
+    pub fn walked_beneath(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.settling.iter().chain(&self.opened).copied()
+    }
+
+    /// Whether anything closed, opened, was walked closed again or woke this
+    /// frame.
+    pub fn any(&self) -> bool {
+        !(self.settling.is_empty() && self.opened.is_empty() && self.woken.is_empty())
+    }
 }
 
 /// What [`update_closed_subtrees`] reads.
@@ -1112,8 +1123,9 @@ mod tests {
         use crate::{
             prelude::*,
             widget::{ImageNodeSize, TextNodeFlags},
-            CalculatedClip, ClosedSubtree, ClosedSubtreeChanges, ContentSize, ExternalLayout,
-            InClosedSubtree, SkipClosedSubtrees, UiPlugin, UiStack, UiSystems,
+            CalculatedClip, ClosedSubtree, ClosedSubtreeChanges, ComputedStackIndex, ContentSize,
+            ExternalLayout, InClosedSubtree, SkipClosedSubtrees, UiClipAudit, UiPlugin, UiStack,
+            UiStackAudit, UiSystems,
         };
         use bevy_a11y::AccessibilityNode;
         use bevy_app::{App, PostUpdate, TaskPoolPlugin};
@@ -1122,9 +1134,10 @@ mod tests {
             visibility::{InheritedVisibility, Visibility},
             Camera, Camera2d, ComputedCameraValues, RenderTargetInfo, Viewport,
         };
+        use bevy_color::Color;
         use bevy_ecs::{change_detection::Tick, entity::EntityHashSet, prelude::*};
         use bevy_image::{Image, TextureAtlasLayout};
-        use bevy_math::{Affine2, UVec2, Vec2};
+        use bevy_math::{Affine2, Rect, UVec2, Vec2};
         use bevy_text::{
             ComputedTextBlock, EmSize, Font, FontSize, TextFont, TextLayoutInfo, TextSpan,
             TextUnwatched,
@@ -1156,6 +1169,16 @@ mod tests {
                 )
                 .unwrap();
             app.insert_resource(SkipClosedSubtrees(skip));
+            // The stack and the clips follow what changed: every frame of
+            // every test here is checked against a build of everything.
+            app.insert_resource(UiStackAudit {
+                check: true,
+                ..default()
+            });
+            app.insert_resource(UiClipAudit {
+                check: true,
+                ..default()
+            });
             app.world_mut().spawn((Camera2d, camera(1.)));
             app
         }
@@ -2520,6 +2543,431 @@ mod tests {
             );
         }
 
+        /// `ui_stack_system`: the stack is built in a frame something it is
+        /// built from changed, and in no other. `UiStackAudit::check` is on in
+        /// every test here, so a stack kept where it should have been built
+        /// is a panic.
+        #[test]
+        fn the_stack_is_built_only_in_a_frame_something_of_it_changed() {
+            let mut pair = Pair::new();
+            let s = pair.each(|world| screen(world, 0.));
+            let other = pair.each(|world| screen(world, 0.));
+            let leaf = pair.each(|world| {
+                let leaf = world.spawn(Node::default()).id();
+                world.entity_mut(other.cell).add_child(leaf);
+                leaf
+            });
+            // Not a node yet, though it has what a node has for the stack;
+            // and an entity that is no node at all.
+            let (late, plain) = pair.each(|world| {
+                let late = world
+                    .spawn((ComputedStackIndex::default(), ZIndex::default()))
+                    .id();
+                // The other has a child that stays, so that it keeps its
+                // `Children` whatever else comes and goes.
+                let stays = world.spawn_empty().id();
+                (late, world.spawn_empty().add_child(stays).id())
+            });
+            // A root, and one whose only child is in the stack without being
+            // a node.
+            let (lone, only) = pair.each(|world| {
+                let only = world.spawn(ComputedStackIndex::default()).id();
+                world.spawn(Node::default()).add_child(only);
+                (world.spawn(Node::default()).id(), only)
+            });
+            pair.update();
+            pair.update();
+            let audit = |pair: &Pair| {
+                let audit = pair.skipping.world().resource::<UiStackAudit>();
+                (audit.built, audit.kept)
+            };
+
+            // Frames in which nothing the stack is made of changes: none,
+            // then a text, a style, a colour, a place.
+            let (built, kept) = audit(&pair);
+            pair.update();
+            pair.each(|world| {
+                world.get_mut::<Text>(s.label).unwrap().0 = "another".into();
+                world.get_mut::<Node>(s.cell).unwrap().width = Val::Px(55.);
+                world.get_mut::<BackgroundColor>(s.cell).unwrap().0 = Color::BLACK;
+                world.get_mut::<UiTransform>(s.icon).unwrap().translation = Val2::px(3., 4.);
+            });
+            pair.update();
+            pair.update();
+            assert_eq!(audit(&pair), (built, kept + 3));
+
+            // Each of these is one build, in its frame.
+            let steps: [(&str, &dyn Fn(&mut World)); 22] = [
+                ("a child spawned", &|world| {
+                    let child = world.spawn(Node::default()).id();
+                    world.entity_mut(s.panel).add_child(child);
+                }),
+                ("children reordered", &|world| {
+                    world.get_mut::<Children>(s.panel).unwrap().swap(0, 1);
+                }),
+                ("a ZIndex written", &|world| {
+                    world.get_mut::<ZIndex>(s.cell).unwrap().0 = -3;
+                }),
+                ("a ZIndex removed", &|world| {
+                    world.entity_mut(s.cell).remove::<ZIndex>();
+                }),
+                ("a GlobalZIndex added", &|world| {
+                    world.entity_mut(s.icon).insert(GlobalZIndex(2));
+                }),
+                ("a GlobalZIndex written", &|world| {
+                    world.get_mut::<GlobalZIndex>(s.icon).unwrap().0 = -2;
+                }),
+                ("a GlobalZIndex removed", &|world| {
+                    world.entity_mut(s.icon).remove::<GlobalZIndex>();
+                }),
+                ("a node moved", &|world| {
+                    world.entity_mut(other.panel).add_child(s.cell);
+                }),
+                ("a node made a root", &|world| {
+                    world.entity_mut(s.cell).remove::<ChildOf>();
+                }),
+                ("a root's ZIndex written", &|world| {
+                    world.get_mut::<ZIndex>(other.root).unwrap().0 = 5;
+                }),
+                ("a root spawned", &|world| {
+                    world.spawn(Node::default());
+                }),
+                ("a node despawned", &|world| {
+                    world.entity_mut(s.icon).despawn();
+                }),
+                ("a node that is a node no longer", &|world| {
+                    world.entity_mut(leaf).remove::<Node>();
+                }),
+                ("an entity that becomes a node", &|world| {
+                    world.entity_mut(late).insert(Node::default());
+                }),
+                ("a root given a parent that is no node", &|world| {
+                    world.entity_mut(plain).add_child(lone);
+                }),
+                ("a node taken from a parent that is no node", &|world| {
+                    world.entity_mut(lone).remove::<ChildOf>();
+                }),
+                (
+                    "a node's only child, no node itself, taken from it",
+                    &|world| {
+                        world.entity_mut(plain).add_child(only);
+                    },
+                ),
+                ("a stack index taken off by another", &|world| {
+                    world.entity_mut(other.label).remove::<ComputedStackIndex>();
+                }),
+                ("a node closed", &|world| collapse(world, s.panel)),
+                ("a node opened", &|world| expand(world, s.panel)),
+                ("a stack index written by another", &|world| {
+                    world.get_mut::<ComputedStackIndex>(s.label).unwrap().0 = 999;
+                }),
+                ("the stack written by another", &|world| {
+                    world.resource_mut::<UiStack>().set_changed();
+                }),
+            ];
+            for (name, step) in steps {
+                let (built, kept) = audit(&pair);
+                pair.each(|world| step(world));
+                pair.update();
+                assert_eq!(audit(&pair), (built + 1, kept), "{name}");
+                pair.same_displayed(name);
+                let world = pair.skipping.world();
+                for (index, &entity) in world.resource::<UiStack>().uinodes.iter().enumerate() {
+                    assert_eq!(
+                        world.get::<ComputedStackIndex>(entity).map(|index| index.0),
+                        Some(index as u32),
+                        "{name}"
+                    );
+                }
+                // And the frame after it is none.
+                pair.update();
+                assert_eq!(
+                    audit(&pair),
+                    (built + 1, kept + 1),
+                    "the frame after {name}"
+                );
+            }
+        }
+
+        /// `update_clipping_system`: only what is beneath a node something
+        /// of whose clip changed is walked. `UiClipAudit::check` is on in
+        /// every test here, so a node left with a clip a walk of everything
+        /// would not give it is a panic.
+        ///
+        /// With ghost nodes everything is walked every frame, and this test
+        /// has nothing to count.
+        #[cfg(not(feature = "ghost_nodes"))]
+        #[test]
+        fn the_clips_are_walked_only_beneath_what_changed() {
+            let mut pair = Pair::new();
+            let s = pair.each(|world| screen(world, 0.));
+            let other = pair.each(|world| screen(world, 0.));
+            // A clipping box and a node in it that another layout owns: only
+            // what is written to them changes, nothing follows from a layout.
+            let (owned, inside) = pair.each(|world| {
+                let inside = world.spawn((Node::default(), ExternalLayout)).id();
+                let owned = world
+                    .spawn((
+                        Node {
+                            overflow: Overflow::clip(),
+                            ..default()
+                        },
+                        ExternalLayout,
+                    ))
+                    .add_child(inside)
+                    .id();
+                world.entity_mut(s.root).add_child(owned);
+                for entity in [owned, inside] {
+                    world.get_mut::<ComputedNode>(entity).unwrap().size = Vec2::splat(50.);
+                }
+                (owned, inside)
+            });
+            for _ in 0..4 {
+                pair.update();
+            }
+            let walked = |pair: &Pair| pair.skipping.world().resource::<UiClipAudit>().walked;
+            assert_eq!(walked(&pair), 0);
+            let clip = |pair: &Pair, entity: Entity| {
+                pair.skipping.world().get::<CalculatedClip>(entity).cloned()
+            };
+            assert!(clip(&pair, inside).is_some());
+
+            // Nothing a clip is made of: a colour, a z index.
+            pair.each(|world| {
+                world.get_mut::<BackgroundColor>(s.cell).unwrap().0 = Color::BLACK;
+                world.get_mut::<ZIndex>(s.cell).unwrap().0 = 3;
+            });
+            pair.update();
+            assert_eq!(walked(&pair), 0);
+
+            // Each of these walks what is beneath the node it is on, at
+            // most; the frames after it, until nothing is walked, are the
+            // clips it put on or took off being found written.
+            let steps: [(&str, u32, &dyn Fn(&mut World)); 18] = [
+                // The panel and its three nodes, and the root whose content they
+                // are with all that is in it.
+                ("a clip lifted", 7, &|world| {
+                    world.get_mut::<Node>(s.panel).unwrap().overflow = Overflow::visible();
+                }),
+                ("a clip set", 7, &|world| {
+                    world.get_mut::<Node>(s.panel).unwrap().overflow = Overflow::clip();
+                }),
+                ("a clipping node moved by its transform", 4, &|world| {
+                    world.get_mut::<UiTransform>(s.panel).unwrap().translation = Val2::px(3., 4.);
+                }),
+                ("a clipping box resized by its owner", 2, &|world| {
+                    world.get_mut::<ComputedNode>(owned).unwrap().size = Vec2::splat(20.);
+                }),
+                ("a clipping box moved by its owner", 2, &|world| {
+                    *world.get_mut::<UiGlobalTransform>(owned).unwrap() =
+                        Affine2::from_translation(Vec2::splat(7.)).into();
+                }),
+                (
+                    "a clip lifted from a box another layout owns",
+                    2,
+                    &|world| {
+                        world.get_mut::<Node>(owned).unwrap().overflow = Overflow::visible();
+                    },
+                ),
+                ("a clip set on a box another layout owns", 2, &|world| {
+                    world.get_mut::<Node>(owned).unwrap().overflow = Overflow::clip();
+                }),
+                ("a node fixed", 1, &|world| {
+                    world.entity_mut(inside).insert(FixedNode);
+                }),
+                ("a node no longer fixed", 1, &|world| {
+                    world.entity_mut(inside).remove::<FixedNode>();
+                }),
+                ("a node given a parent that does not clip", 1, &|world| {
+                    world.entity_mut(s.root).add_child(inside);
+                }),
+                ("a node given a parent that clips", 1, &|world| {
+                    world.entity_mut(owned).add_child(inside);
+                }),
+                ("a node made a root", 1, &|world| {
+                    world.entity_mut(inside).remove::<ChildOf>();
+                }),
+                ("a node that takes no clip", 1, &|world| {
+                    world.entity_mut(s.cell).insert(OverrideClip);
+                }),
+                ("a node that takes its clip again", 1, &|world| {
+                    world.entity_mut(s.cell).remove::<OverrideClip>();
+                }),
+                ("a clip taken off by another", 1, &|world| {
+                    world.entity_mut(s.label).remove::<CalculatedClip>();
+                }),
+                ("a clip written by another", 1, &|world| {
+                    *world.get_mut::<CalculatedClip>(s.label).unwrap() =
+                        CalculatedClip::FullyClipped;
+                }),
+                ("a node given another parent", 10, &|world| {
+                    world.entity_mut(other.root).add_child(s.cell);
+                }),
+                ("a node collapsed", 7, &|world| collapse(world, s.panel)),
+            ];
+            for (name, at_most, step) in steps {
+                pair.each(|world| step(world));
+                pair.update();
+                assert!(
+                    (1..=at_most).contains(&walked(&pair)),
+                    "{name}: {} nodes walked",
+                    walked(&pair)
+                );
+                pair.same_displayed(name);
+                assert_eq!(
+                    clip(&pair, inside),
+                    pair.reference
+                        .world()
+                        .get::<CalculatedClip>(inside)
+                        .cloned(),
+                    "{name}"
+                );
+                pair.update();
+                pair.update();
+                pair.update();
+                assert_eq!(walked(&pair), 0, "after {name}");
+                assert_eq!(
+                    pair.skipping.world().resource::<UiClipAudit>().full_walks,
+                    0,
+                    "{name}"
+                );
+            }
+
+            // More changed nodes than it is worth finding one by one:
+            // everything is walked.
+            pair.each(|world| {
+                for _ in 0..70 {
+                    let child = world.spawn(Node::default()).id();
+                    world.entity_mut(other.panel).add_child(child);
+                }
+            });
+            pair.update();
+            pair.same_displayed("many new nodes");
+            assert_eq!(
+                pair.skipping.world().resource::<UiClipAudit>().full_walks,
+                1
+            );
+        }
+
+        /// Another system may write its own clip over this one's every frame,
+        /// after it, and give the component back the tick it had when the
+        /// clip is the one it wrote before, so that it is no change to the
+        /// renderer (a markup library does, for its images). Nothing then
+        /// says the clip is not this system's: such a node is walked every
+        /// frame, as every node used to be, and the other system always
+        /// starts from the clip the node inherits.
+        #[test]
+        fn a_clip_another_system_writes_over_every_frame_is_reset_every_frame() {
+            /// The rect its owner clips a node to, on top of what it inherits.
+            #[derive(Component)]
+            struct OwnClip(Rect);
+            /// The clip the owner last wrote, and when.
+            #[derive(Component)]
+            struct Kept(CalculatedClip, Tick);
+
+            fn own_clips(world: &mut World) {
+                let mut nodes = world.query::<(
+                    Entity,
+                    &OwnClip,
+                    &UiGlobalTransform,
+                    Option<&CalculatedClip>,
+                )>();
+                let clips: Vec<(Entity, CalculatedClip)> = nodes
+                    .iter(world)
+                    .map(|(entity, own, transform, inherited)| {
+                        let inherited = inherited.cloned().unwrap_or_default();
+                        (entity, inherited.with_rect(own.0, transform))
+                    })
+                    .collect();
+                let now = world.change_tick();
+                for (entity, clip) in clips {
+                    let mut node = world.entity_mut(entity);
+                    let kept = node
+                        .get::<Kept>()
+                        .filter(|kept| kept.0 == clip)
+                        .map(|kept| kept.1);
+                    match kept {
+                        Some(since) => match node.get_mut::<CalculatedClip>() {
+                            Some(mut current) => {
+                                *current.bypass_change_detection() = clip;
+                                current.set_last_changed(since);
+                            }
+                            None => {
+                                node.insert(clip);
+                                node.get_mut::<CalculatedClip>()
+                                    .unwrap()
+                                    .set_last_added(since);
+                            }
+                        },
+                        None => {
+                            node.insert((clip.clone(), Kept(clip, now)));
+                        }
+                    }
+                }
+            }
+
+            let mut pair = Pair::new();
+            for app in [&mut pair.skipping, &mut pair.reference] {
+                app.add_systems(
+                    PostUpdate,
+                    own_clips
+                        .in_set(UiSystems::PostLayout)
+                        .after(crate::update::update_clipping_system),
+                );
+            }
+            let s = pair.each(|world| screen(world, 0.));
+            pair.update();
+            pair.update();
+            // One beneath a panel that clips, one beneath nothing that does.
+            let own = OwnClip(Rect::new(-2., -2., 2., 2.));
+            let bare = pair.each(|world| {
+                world.entity_mut(s.icon).insert(OwnClip(own.0));
+                let bare = world.spawn((Node::default(), OwnClip(own.0))).id();
+                world.entity_mut(s.root).add_child(bare);
+                bare
+            });
+            let rects = |world: &World, entity: Entity| {
+                world
+                    .get::<CalculatedClip>(entity)
+                    .and_then(CalculatedClip::rects)
+                    .map(<[_]>::len)
+            };
+            let mut written_at = None;
+            for frame in 0..8 {
+                pair.update();
+                let world = pair.skipping.world();
+                // The panel's box and its own; its own alone.
+                assert_eq!(rects(world, s.icon), Some(2), "frame {frame}");
+                assert_eq!(rects(world, bare), Some(1), "frame {frame}");
+                // And to the renderer, a clip written once.
+                if frame >= 2 {
+                    let now = [s.icon, bare].map(|node| written::<CalculatedClip>(world, node));
+                    assert_eq!(*written_at.get_or_insert(now), now, "frame {frame}");
+                }
+            }
+            // Its owner lets go of it: it has the clip it inherits, and is
+            // no longer walked.
+            pair.each(|world| {
+                world.entity_mut(s.icon).remove::<OwnClip>();
+                world.entity_mut(bare).remove::<OwnClip>();
+            });
+            pair.update();
+            pair.update();
+            let world = pair.skipping.world();
+            assert_eq!(rects(world, s.icon), Some(1));
+            assert_eq!(rects(world, bare), None);
+            #[cfg(not(feature = "ghost_nodes"))]
+            {
+                pair.update();
+                assert_eq!(world_walked(&pair), 0);
+            }
+        }
+
+        #[cfg(not(feature = "ghost_nodes"))]
+        fn world_walked(pair: &Pair) -> u32 {
+            pair.skipping.world().resource::<UiClipAudit>().walked
+        }
+
         /// Everything at once: two apps, one skipping and one not, are given
         /// the same long run of closings, openings, edits, moves, spawns and
         /// despawns. What is displayed is the same in both after every
@@ -2556,8 +3004,10 @@ mod tests {
                 (seed % below as u64) as usize
             };
             for step in 0..steps {
-                let s = screens[next(screens.len())];
-                let kind = next(19);
+                let own_z = next(screens.len());
+                let s = screens[own_z];
+                let own_z = own_z as i32 + 1;
+                let kind = next(22);
                 let value = next(1000);
                 let to = screens[next(screens.len())];
                 let victim =
@@ -2616,6 +3066,24 @@ mod tests {
                             if let Some(victim) = victim {
                                 world.entity_mut(victim).despawn();
                             }
+                        }
+                        18 => {
+                            world.get_mut::<ZIndex>(s.cell).unwrap().0 = (value % 5) as i32 - 2;
+                        }
+                        19 => {
+                            // Its own z, shared with no other: a stack root
+                            // beneath a closed node leaves the stack, and
+                            // comes back to it after its equals.
+                            if world.get::<GlobalZIndex>(s.icon).is_some() {
+                                world.entity_mut(s.icon).remove::<GlobalZIndex>();
+                            } else {
+                                world.entity_mut(s.icon).insert(GlobalZIndex(own_z));
+                            }
+                        }
+                        20 => {
+                            // The other camera's target is rescaled.
+                            let scale_factor = 1. + (value % 3) as f32;
+                            *world.get_mut::<Camera>(other_camera).unwrap() = camera(scale_factor);
                         }
                         17 => {
                             // A spawned text to another screen's panel.

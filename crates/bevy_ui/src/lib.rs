@@ -92,9 +92,12 @@ use bevy_app::{prelude::*, AnimationSystems, HierarchyPropagatePlugin, Propagate
 use bevy_camera::CameraUpdateSystems;
 use bevy_ecs::prelude::*;
 use bevy_input::InputSystems;
+pub use layout::clipping::{ClipChanges, ClipScratch, UiClipAudit};
 use layout::ui_surface::UiSurface;
 use stack::ui_stack_system;
-pub use stack::{ComputedStackIndex, UiStack};
+pub use stack::{
+    ComputedStackIndex, StackChanges, StackInputs, StackScratch, UiStack, UiStackAudit,
+};
 use update::{propagate_ui_target_cameras, update_clipping_system};
 
 /// The basic plugin for Bevy UI
@@ -219,7 +222,12 @@ impl Plugin for UiPlugin {
                 ui_layout_system
                     .in_set(UiSystems::Layout)
                     .ambiguous_with(bevy_sprite::update_text2d_layout),
-                ui_stack_system.in_set(UiSystems::Stack),
+                // The stack leaves out what is beneath a closed node: it is
+                // built from this frame's closings and openings, not the last
+                // one's.
+                ui_stack_system
+                    .in_set(UiSystems::Stack)
+                    .after(update_closed_subtrees),
                 update_clipping_system.in_set(UiSystems::PostLayout),
                 // Potential conflicts: `Assets<Image>`
                 // They run independently since `widget::image_node_system` will only ever observe

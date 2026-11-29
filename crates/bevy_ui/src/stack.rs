@@ -1,14 +1,18 @@
 //! This module contains the systems that update the stored UI nodes stack
 
+#[cfg(feature = "ghost_nodes")]
+use crate::experimental::GhostNode;
 use crate::{
-    closed::{ClosedSubtree, ClosedSubtreeChanges},
+    closed::{ClosedSubtree, ClosedSubtreeChanges, InClosedSubtree},
     experimental::{UiChildren, UiRootNodes},
-    GlobalZIndex, ZIndex,
+    GlobalZIndex, Node, ZIndex,
 };
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     entity::{EntityHashMap, EntityHashSet},
+    lifecycle::RemovedComponents,
     prelude::*,
+    system::SystemParam,
 };
 use bevy_reflect::std_traits::ReflectDefault;
 use bevy_reflect::Reflect;
@@ -35,6 +39,22 @@ pub struct UiStack {
     pub uinodes: Vec<Entity>,
 }
 
+/// A debug check of [`ui_stack_system`], which builds the stack only in a frame
+/// in which something it reads changed. Insert it to count the builds, and
+/// set [`check`](Self::check) to have every other frame build the stack
+/// anyway and compare.
+#[derive(Debug, Resource, Default)]
+pub struct UiStackAudit {
+    /// In a frame the stack is kept, build it anyway, and panic if it is not
+    /// the stack that is kept: something the system reads is missing from
+    /// [`StackChanges`].
+    pub check: bool,
+    /// How many frames the stack was built in.
+    pub built: u32,
+    /// How many frames it was kept in.
+    pub kept: u32,
+}
+
 /// A `StackRoot` can be either a root UI node, or a parented UI node with a `GlobalZIndex` component.
 /// The stack root and its descedents, up to any nested `StackRoots`, occupy a contiguous range in the render stack.
 #[derive(Ord, PartialOrd, PartialEq, Eq)]
@@ -45,54 +65,212 @@ pub(crate) struct StackRoot {
     previous_index: usize,
 }
 
+/// What [`ui_stack_system`] builds the stack from.
+#[derive(SystemParam)]
+pub struct StackInputs<'w, 's> {
+    ui_root_nodes: UiRootNodes<'w, 's>,
+    root_node_query: Query<
+        'w,
+        's,
+        (
+            Entity,
+            Option<Ref<'static, GlobalZIndex>>,
+            Option<Ref<'static, ZIndex>>,
+        ),
+    >,
+    zindex_global_node_query: Query<
+        'w,
+        's,
+        (
+            Entity,
+            Ref<'static, GlobalZIndex>,
+            Option<Ref<'static, ZIndex>>,
+        ),
+        With<ComputedStackIndex>,
+    >,
+    ui_children: UiChildren<'w, 's>,
+    zindex_query:
+        Query<'w, 's, Option<&'static ZIndex>, (With<ComputedStackIndex>, Without<GlobalZIndex>)>,
+    closed_query: Query<'w, 's, (), With<ClosedSubtree>>,
+    closed_changes: Option<Res<'w, ClosedSubtreeChanges>>,
+    parents: Query<'w, 's, &'static ChildOf>,
+}
+
+/// An entity the stack holds or is reached through.
+#[cfg(not(feature = "ghost_nodes"))]
+type Stacked = With<Node>;
+#[cfg(feature = "ghost_nodes")]
+type Stacked = Or<(With<Node>, With<GhostNode>)>;
+
+/// A change of something [`StackInputs`] reads on an entity: the half of
+/// [`StackChanges`] that a scan finds.
+type StackedChanged = (
+    Stacked,
+    // What sleeps beneath a closed node (closed.rs) is not in the stack, and
+    // nothing of it is read.
+    Without<InClosedSubtree>,
+    Or<(
+        // The roots, and what is reached from them.
+        Added<Node>,
+        Changed<ChildOf>,
+        Changed<Children>,
+        // The order, and what is a stack root.
+        Changed<ZIndex>,
+        Changed<GlobalZIndex>,
+        // What the stack writes back, new or written by another.
+        Changed<ComputedStackIndex>,
+    )>,
+);
+
+/// Whether anything [`ui_stack_system`] reads has changed since its last
+/// run: with nothing changed, the stack it would build is the stack it has.
+///
+/// THE LIST: whatever [`StackInputs`] comes to read has its changes named
+/// here, in [`StackedChanged`] for a component written or added and
+/// below for one removed, or the stack goes stale. [`UiStackAudit::check`]
+/// finds a read that is missing.
+#[derive(SystemParam)]
+pub struct StackChanges<'w, 's> {
+    removed_nodes: RemovedComponents<'w, 's, Node>,
+    removed_child_of: RemovedComponents<'w, 's, ChildOf>,
+    removed_children: RemovedComponents<'w, 's, Children>,
+    removed_zindex: RemovedComponents<'w, 's, ZIndex>,
+    removed_global_zindex: RemovedComponents<'w, 's, GlobalZIndex>,
+    removed_stack_index: RemovedComponents<'w, 's, ComputedStackIndex>,
+    #[cfg(feature = "ghost_nodes")]
+    changed_ghosts: Query<'w, 's, (), Added<GhostNode>>,
+    #[cfg(feature = "ghost_nodes")]
+    removed_ghosts: RemovedComponents<'w, 's, GhostNode>,
+    /// Closed nodes are stacked without what is beneath them.
+    closed_changes: Option<Res<'w, ClosedSubtreeChanges>>,
+}
+
+impl StackChanges<'_, '_> {
+    /// Whether anything of the list changed, the scan of
+    /// [`StackedChanged`] apart. Every reader is read to its end.
+    fn any(&mut self) -> bool {
+        let removed = self.removed_nodes.read().count()
+            + self.removed_child_of.read().count()
+            + self.removed_children.read().count()
+            + self.removed_zindex.read().count()
+            + self.removed_global_zindex.read().count()
+            + self.removed_stack_index.read().count();
+        #[cfg(feature = "ghost_nodes")]
+        let removed = removed
+            + self.removed_ghosts.read().count()
+            + usize::from(!self.changed_ghosts.is_empty());
+        removed > 0
+            || self
+                .closed_changes
+                .as_ref()
+                .is_some_and(|changes| changes.any())
+    }
+}
+
+/// Buffers [`ui_stack_system`] keeps between runs.
+#[derive(Default)]
+pub struct StackScratch {
+    cache: Vec<(Entity, i32)>,
+    stack_roots: Vec<(Entity, StackRoot)>,
+    stack_root_order: EntityHashMap<usize>,
+    visited_stack_roots: EntityHashSet,
+    built: UiStack,
+}
+
 /// Generates the render stack for UI nodes.
 ///
 /// Create a list of `StackRoot`s from parentless entities and entities with a `GlobalZIndex` component.
 /// Then build the `UiStack` from a walk of the existing layout trees starting from each stack root,
 /// filtering branches by `Without<GlobalZIndex>`so that we don't revisit nodes.
+///
+/// The stack is built in a frame in which something it is built from changed
+/// ([`StackChanges`]), and kept as it is in every other.
 pub fn ui_stack_system(
-    mut cache: Local<Vec<(Entity, i32)>>,
-    mut stack_roots: Local<Vec<(Entity, StackRoot)>>,
-    mut stack_root_order: Local<EntityHashMap<usize>>,
-    mut visited_stack_roots: Local<EntityHashSet>,
+    mut scratch: Local<StackScratch>,
     mut ui_stack: ResMut<UiStack>,
-    ui_root_nodes: UiRootNodes,
-    root_node_query: Query<(Entity, Option<Ref<GlobalZIndex>>, Option<Ref<ZIndex>>)>,
-    zindex_global_node_query: Query<
-        (Entity, Ref<GlobalZIndex>, Option<Ref<ZIndex>>),
-        With<ComputedStackIndex>,
-    >,
-    ui_children: UiChildren,
-    zindex_query: Query<Option<&ZIndex>, (With<ComputedStackIndex>, Without<GlobalZIndex>)>,
-    mut update_query: Query<&mut ComputedStackIndex>,
-    closed_query: Query<(), With<ClosedSubtree>>,
-    closed_changes: Option<Res<ClosedSubtreeChanges>>,
-    parents: Query<&ChildOf>,
+    inputs: StackInputs,
+    mut changes: StackChanges,
+    mut indices: ParamSet<(Query<(), StackedChanged>, Query<&mut ComputedStackIndex>)>,
+    mut audit: Option<ResMut<UiStackAudit>>,
 ) {
+    let scratch = &mut *scratch;
+    // Not short-circuited: each of them is read every run.
+    let changed = changes.any() | !indices.p0().is_empty() | ui_stack.is_changed();
+    if !changed {
+        let Some(audit) = &mut audit else {
+            return;
+        };
+        audit.kept += 1;
+        if audit.check {
+            build_stack(&inputs, &ui_stack, scratch);
+            let update_query = indices.p1();
+            assert!(
+                scratch.built.uinodes == ui_stack.uinodes
+                    && scratch.built.partition == ui_stack.partition
+                    && ui_stack
+                        .uinodes
+                        .iter()
+                        .enumerate()
+                        .all(|(index, &entity)| update_query
+                            .get(entity)
+                            .is_ok_and(|stack_index| stack_index.0 == index as u32)),
+                "the UI stack was kept in a frame it would have been built differently: \
+                something ui_stack_system reads is not in StackChanges"
+            );
+        }
+        return;
+    }
+    if let Some(audit) = &mut audit {
+        audit.built += 1;
+    }
+
+    build_stack(&inputs, &ui_stack, scratch);
+    core::mem::swap(&mut *ui_stack, &mut scratch.built);
+
+    let mut update_query = indices.p1();
+    for (i, entity) in ui_stack.uinodes.iter().enumerate() {
+        if let Ok(mut stack_index) = update_query.get_mut(*entity) {
+            stack_index.set_if_neq(ComputedStackIndex(i as u32));
+        }
+    }
+}
+
+/// Builds the stack that follows `previous` into `scratch.built`.
+fn build_stack(inputs: &StackInputs, previous: &UiStack, scratch: &mut StackScratch) {
+    let StackScratch {
+        cache,
+        stack_roots,
+        stack_root_order,
+        visited_stack_roots,
+        built,
+    } = scratch;
     // A closed node's descendants (closed.rs) are left out of the stack:
     // nothing draws, picks or focuses them until it opens.
-    let closed_changes = closed_changes.as_deref();
+    let closed_changes = inputs.closed_changes.as_deref();
     let skips_below = |entity: Entity| {
-        closed_changes
-            .is_some_and(|changes| changes.unstacks_below(entity, closed_query.contains(entity)))
+        closed_changes.is_some_and(|changes| {
+            changes.unstacks_below(entity, inputs.closed_query.contains(entity))
+        })
     };
     stack_root_order.clear();
-    for (order, partition) in ui_stack.partition.iter().enumerate() {
-        stack_root_order.insert(ui_stack.uinodes[partition.start], order);
+    for (order, partition) in previous.partition.iter().enumerate() {
+        stack_root_order.insert(previous.uinodes[partition.start], order);
     }
-    ui_stack.partition.clear();
-    ui_stack.uinodes.clear();
+    built.partition.clear();
+    built.uinodes.clear();
     visited_stack_roots.clear();
 
-    for (id, maybe_global_zindex, maybe_zindex) in
-        root_node_query.iter_many(ui_root_nodes.iter()).matched()
+    for (id, maybe_global_zindex, maybe_zindex) in inputs
+        .root_node_query
+        .iter_many(inputs.ui_root_nodes.iter())
+        .matched()
     {
         let previous = stack_root_order.get(&id).copied();
         stack_roots.push((
             id,
             StackRoot {
-                global_z: maybe_global_zindex.map(|z| z.0).unwrap_or(0),
-                local_z: maybe_zindex.map(|z| z.0).unwrap_or(0),
+                global_z: maybe_global_zindex.as_ref().map(|z| z.0).unwrap_or(0),
+                local_z: maybe_zindex.as_ref().map(|z| z.0).unwrap_or(0),
                 new_or_changed: previous.is_none()
                     || maybe_global_zindex.as_ref().is_some_and(Ref::is_changed)
                     || maybe_zindex.as_ref().is_some_and(Ref::is_changed),
@@ -102,12 +280,12 @@ pub fn ui_stack_system(
         visited_stack_roots.insert(id);
     }
 
-    for (id, global_zindex, maybe_zindex) in zindex_global_node_query.iter() {
+    for (id, global_zindex, maybe_zindex) in inputs.zindex_global_node_query.iter() {
         if visited_stack_roots.contains(&id) {
             continue;
         }
         // Not out of a closed subtree either.
-        if parents.iter_ancestors(id).any(&skips_below) {
+        if inputs.parents.iter_ancestors(id).any(&skips_below) {
             continue;
         }
 
@@ -116,7 +294,7 @@ pub fn ui_stack_system(
             id,
             StackRoot {
                 global_z: global_zindex.0,
-                local_z: maybe_zindex.map(|z| z.0).unwrap_or(0),
+                local_z: maybe_zindex.as_ref().map(|z| z.0).unwrap_or(0),
                 new_or_changed: previous.is_none()
                     || global_zindex.is_changed()
                     || maybe_zindex.as_ref().is_some_and(Ref::is_changed),
@@ -130,23 +308,17 @@ pub fn ui_stack_system(
     stack_roots.sort_unstable_by(|(_, a), (_, b)| a.cmp(b));
 
     for (root_entity, _) in stack_roots.drain(..) {
-        let start = ui_stack.uinodes.len();
+        let start = built.uinodes.len();
         update_uistack_recursive(
-            &mut cache,
+            cache,
             root_entity,
-            &ui_children,
-            &zindex_query,
+            &inputs.ui_children,
+            &inputs.zindex_query,
             &skips_below,
-            &mut ui_stack.uinodes,
+            &mut built.uinodes,
         );
-        let end = ui_stack.uinodes.len();
-        ui_stack.partition.push(start..end);
-    }
-
-    for (i, entity) in ui_stack.uinodes.iter().enumerate() {
-        if let Ok(mut stack_index) = update_query.get_mut(*entity) {
-            stack_index.set_if_neq(ComputedStackIndex(i as u32));
-        }
+        let end = built.uinodes.len();
+        built.partition.push(start..end);
     }
 }
 

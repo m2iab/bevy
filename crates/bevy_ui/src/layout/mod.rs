@@ -1,8 +1,8 @@
 #[cfg(feature = "ghost_nodes")]
-use crate::experimental::GhostNode;
+use crate::experimental::{GhostNode, UiRootNodes};
 use crate::{
     closed::{ClosedSubtree, ClosedSubtreeChanges, InClosedSubtree, SleepLooks, Slept},
-    experimental::{UiChildren, UiRootNodes},
+    experimental::UiChildren,
     ui_transform::{UiGlobalTransform, UiTransform},
     ComputedNode, ComputedUiRenderTargetInfo, ContentSize, Display, FixedNode, IgnoreScroll,
     LayoutConfig, Node, Outline, OverflowAxis, ScrollPosition,
@@ -175,6 +175,34 @@ pub struct LayoutSleep<'w, 's> {
     changes: Option<Res<'w, ClosedSubtreeChanges>>,
     /// The nodes that sleep: the scan of the others leaves them out.
     asleep_nodes: Query<'w, 's, SyncedNode, (Without<ExternalLayout>, With<InClosedSubtree>)>,
+    /// The roots this system lays out: not those laid out elsewhere, and
+    /// not the closed ones, which are named when they are to be walked.
+    #[cfg(not(feature = "ghost_nodes"))]
+    open_roots: Query<
+        'w,
+        's,
+        Entity,
+        (
+            With<Node>,
+            Without<ChildOf>,
+            Without<ExternalLayout>,
+            Without<ClosedSubtree>,
+        ),
+    >,
+    #[cfg(not(feature = "ghost_nodes"))]
+    closed_roots: Query<
+        'w,
+        's,
+        (),
+        (
+            With<Node>,
+            Without<ChildOf>,
+            Without<ExternalLayout>,
+            With<ClosedSubtree>,
+        ),
+    >,
+    /// The roots of this run.
+    roots: Local<'s, Vec<Entity>>,
     added_external: Query<'w, 's, Entity, (Added<ExternalLayout>, Without<InClosedSubtree>)>,
     /// This system's last look at each sleep.
     looks: Local<'s, SleepLooks>,
@@ -184,7 +212,7 @@ pub struct LayoutSleep<'w, 's> {
 /// Updates the UI's layout tree, computes the new layout geometry and then updates the sizes and transforms of all the UI nodes.
 pub fn ui_layout_system(
     mut ui_surface: ResMut<UiSurface>,
-    ui_root_node_query: UiRootNodes,
+    #[cfg(feature = "ghost_nodes")] ui_root_node_query: UiRootNodes,
     fixed_nodes_query: Query<Entity, (With<FixedNode>, With<ChildOf>)>,
     ui_children: UiChildren,
     mut node_query: Query<SyncedNode, (Without<ExternalLayout>, Without<InClosedSubtree>)>,
@@ -373,7 +401,27 @@ pub fn ui_layout_system(
             .is_some_and(|changes| changes.skips_below(entity, sleep.closed.contains(entity)))
     };
 
-    for ui_root_entity in ui_root_node_query.iter().chain(fixed_nodes_query.iter()) {
+    // Most roots of an application that keeps its screens built are closed,
+    // or laid out elsewhere: only the others are visited, with the closed
+    // ones walked this frame (the frame they close, or when a node arrives
+    // beneath them).
+    sleep.roots.clear();
+    #[cfg(feature = "ghost_nodes")]
+    sleep.roots.extend(ui_root_node_query.iter());
+    #[cfg(not(feature = "ghost_nodes"))]
+    {
+        sleep.roots.extend(sleep.open_roots.iter());
+        if let Some(changes) = closed_changes {
+            sleep.roots.extend(
+                changes
+                    .walked_beneath()
+                    .filter(|&entity| sleep.closed_roots.contains(entity)),
+            );
+        }
+    }
+    sleep.roots.extend(fixed_nodes_query.iter());
+
+    for &ui_root_entity in sleep.roots.iter() {
         // A root laid out elsewhere is not this system's to sync, compute or
         // write.
         if external_query.contains(ui_root_entity) {
