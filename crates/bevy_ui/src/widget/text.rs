@@ -1,4 +1,5 @@
 use crate::{
+    closed::{ClosedSubtreeChanges, InClosedSubtree, SleepLooks, Slept},
     ComputedNode, ComputedUiRenderTargetInfo, ContentSize, FixedMeasure, Measure, MeasureArgs,
     Node, NodeMeasure,
 };
@@ -6,12 +7,12 @@ use bevy_asset::Assets;
 use bevy_color::Color;
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
-    change_detection::DetectChanges,
+    change_detection::{DetectChanges, Mut},
     component::Component,
     entity::Entity,
-    query::With,
+    query::{With, Without},
     reflect::ReflectComponent,
-    system::{Query, Res, ResMut},
+    system::{Local, Query, Res, ResMut, SystemChangeTick},
     world::Ref,
 };
 use bevy_image::prelude::*;
@@ -275,6 +276,18 @@ impl Measure for TextMeasure {
     }
 }
 
+/// What [`measure_text_system`] reads and writes of a text.
+type MeasuredText<'a> = (
+    Entity,
+    Ref<'a, Text>,
+    Ref<'a, TextLayout>,
+    Mut<'a, ContentSize>,
+    Mut<'a, TextNodeFlags>,
+    Mut<'a, ComputedTextBlock>,
+    Ref<'a, ComputedUiRenderTargetInfo>,
+    &'a ComputedNode,
+);
+
 /// Generates a new [`Measure`] for a text node on changes to its [`Text`] component.
 ///
 /// A `Measure` is used by the UI's layout algorithm to determine the appropriate amount of space
@@ -298,37 +311,90 @@ pub fn measure_text_system(
             Ref<ComputedUiRenderTargetInfo>,
             &ComputedNode,
         ),
-        With<Node>,
+        (With<Node>, Without<InClosedSubtree>),
     >,
     mut text_reader: TextUiReader,
     mut text_pipeline: ResMut<TextPipeline>,
     mut font_system: ResMut<FontCx>,
     mut layout_cx: ResMut<LayoutCx>,
     rem_size: Res<RemSize>,
+    closed_changes: Option<Res<ClosedSubtreeChanges>>,
+    mut looks: Local<SleepLooks>,
+    ticks: SystemChangeTick,
 ) {
-    for (
-        entity,
+    let closed_changes = closed_changes.as_deref();
+    if let Some(closed_changes) = closed_changes {
+        looks.look(closed_changes.sleeps(), &ticks);
+    }
+    // What sleeps beneath a closed node (closed.rs) is left out of the
+    // query. A text that woke this frame is tested for the same changes,
+    // over its sleep, and for nothing else: one that did not change is not
+    // measured again for having been closed.
+    let woken = closed_changes.filter(|changes| !changes.none_woke());
+    let rem_size_changed = rem_size.is_changed();
+
+    // Whether a text is to be measured, and with that whether its
+    // `ContentSize` is new: tested for every text, so kept apart from the
+    // measuring.
+    let wants = |(
+        _,
         text,
+        _,
+        content_size,
+        text_flags,
+        computed,
+        computed_target,
+        computed_node,
+    ): &MeasuredText,
+                 slept: Option<Slept>|
+     -> Option<bool> {
+        let (target_changed, rem_changed, text_changed, content_size_added) = match slept {
+            Some(slept) => (
+                slept.changed(computed_target),
+                slept.changed(&rem_size),
+                slept.changed(text),
+                slept.added(content_size),
+            ),
+            None => (
+                computed_target.is_changed(),
+                rem_size_changed,
+                text.is_changed(),
+                content_size.is_added(),
+            ),
+        };
+        // Beneath a closed node (closed.rs) the layout may write a node's
+        // `inverse_scale_factor`, in the walk a closed subtree is given when
+        // something is moved into it, while the node's target is still the
+        // one it fell asleep with: the propagation leaves what sleeps out,
+        // and a node spawned beneath a sleeper inherits what the sleeper
+        // holds. The test below then finds nothing the frame the target is
+        // put right. So a text shaped at another scale than its target's is
+        // measured too, which is what that test finds wherever nothing
+        // sleeps.
+        let shaped_at_another_scale =
+            1e-5 < (computed_target.scale_factor() - computed.buffer().scale()).abs();
+        // Note: the ComputedTextBlock::needs_rerender bool is cleared in create_text_measure().
+        // 1e-5 epsilon to ignore tiny scale factor float errors
+        (1e-5 < (computed_target.scale_factor() - computed_node.inverse_scale_factor.recip()).abs()
+            || shaped_at_another_scale
+            || computed.needs_rerender(target_changed, rem_changed)
+            || text_changed
+            || text_flags.needs_measure_fn
+            || content_size_added)
+            .then_some(content_size_added)
+    };
+
+    let mut measure = |(
+        entity,
+        _,
         block,
         mut content_size,
         mut text_flags,
         mut computed,
         computed_target,
-        computed_node,
-    ) in &mut text_query
-    {
-        // Note: the ComputedTextBlock::needs_rerender bool is cleared in create_text_measure().
-        // 1e-5 epsilon to ignore tiny scale factor float errors
-        if !(1e-5
-            < (computed_target.scale_factor() - computed_node.inverse_scale_factor.recip()).abs()
-            || computed.needs_rerender(computed_target.is_changed(), rem_size.is_changed())
-            || text.is_changed()
-            || text_flags.needs_measure_fn
-            || content_size.is_added())
-        {
-            continue;
-        }
-
+        _,
+    ): MeasuredText,
+                       content_size_added: bool| {
         match text_pipeline.create_text_measure(
             entity,
             fonts.as_ref(),
@@ -345,7 +411,7 @@ pub fn measure_text_system(
                 if block.linebreak == LineBreak::NoWrap {
                     let size = measure.max;
                     let measure_changed = text_flags.cache_no_wrap_measure(size);
-                    if content_size.is_added() || measure_changed {
+                    if content_size_added || measure_changed {
                         content_size.set(NodeMeasure::Fixed(FixedMeasure { size }));
                     }
                 } else {
@@ -375,6 +441,23 @@ pub fn measure_text_system(
                 panic!("Fatal error when processing text: {e}.");
             }
         };
+    };
+
+    for item in &mut text_query {
+        // A woken text is taken once, below.
+        if let Some(content_size_added) = wants(&item, None)
+            && woken.is_none_or(|woken| woken.woke(item.0).is_none())
+        {
+            measure(item, content_size_added);
+        }
+    }
+    for (entity, sleep) in woken.into_iter().flat_map(ClosedSubtreeChanges::woken) {
+        if let Ok(item) = text_query.get_mut(entity)
+            && let Some(content_size_added) =
+                wants(&item, Some(looks.slept(sleep, ticks.this_run())))
+        {
+            measure(item, content_size_added);
+        }
     }
 }
 
@@ -390,67 +473,108 @@ pub fn text_system(
     mut textures: ResMut<Assets<Image>>,
     mut font_atlas_set: ResMut<FontAtlasSet>,
     mut text_pipeline: ResMut<TextPipeline>,
-    mut text_query: Query<(
-        Ref<ComputedNode>,
-        &TextLayout,
-        &mut TextLayoutInfo,
-        &mut TextNodeFlags,
-        &mut ComputedTextBlock,
-        Ref<FontHinting>,
-    )>,
+    mut text_query: Query<
+        (
+            Entity,
+            Ref<ComputedNode>,
+            &TextLayout,
+            &mut TextLayoutInfo,
+            &mut TextNodeFlags,
+            &mut ComputedTextBlock,
+            Ref<FontHinting>,
+        ),
+        Without<InClosedSubtree>,
+    >,
     mut scale_cx: ResMut<ScaleCx>,
+    closed_changes: Option<Res<ClosedSubtreeChanges>>,
+    mut looks: Local<SleepLooks>,
+    ticks: SystemChangeTick,
 ) {
-    for (node, block, mut text_layout_info, mut text_flags, mut computed, hinting) in
-        &mut text_query
-    {
-        if node.is_changed() || text_flags.needs_recompute || hinting.is_changed() {
-            // Skip the text node if it is waiting for a new measure func
-            if text_flags.needs_measure_fn {
-                continue;
+    if let Some(closed_changes) = &closed_changes {
+        looks.look(closed_changes.sleeps(), &ticks);
+    }
+    // What sleeps beneath a closed node (closed.rs) is left out of the
+    // query. A text that woke this frame is tested for the same changes,
+    // over its sleep.
+    let woken = closed_changes
+        .as_deref()
+        .filter(|changes| !changes.none_woke());
+
+    let mut layout =
+        |(_, node, block, mut text_layout_info, mut text_flags, mut computed, hinting): (
+            Entity,
+            Ref<ComputedNode>,
+            &TextLayout,
+            Mut<TextLayoutInfo>,
+            Mut<TextNodeFlags>,
+            Mut<ComputedTextBlock>,
+            Ref<FontHinting>,
+        )| {
+            {
+                // Skip the text node if it is waiting for a new measure func
+                if text_flags.needs_measure_fn {
+                    return;
+                }
+
+                let physical_node_size = if block.linebreak == LineBreak::NoWrap {
+                    // With `NoWrap` set, no constraints are placed on the width of the text.
+                    TextBounds::UNBOUNDED
+                } else {
+                    let content_box_size = node.content_box().size();
+                    TextBounds::new(content_box_size.x, content_box_size.y)
+                };
+
+                match text_pipeline.update_text_layout_info(
+                    &mut text_layout_info,
+                    &mut font_atlas_set,
+                    &mut textures,
+                    &mut computed,
+                    &mut scale_cx,
+                    physical_node_size,
+                    block.justify,
+                    *hinting,
+                ) {
+                    Err(
+                        TextError::NoSuchFont
+                        | TextError::NoSuchFontFamily(_)
+                        | TextError::DegenerateScaleFactor,
+                    ) => {
+                        // There was an error processing the text layout, try again next frame
+                        text_flags.needs_recompute = true;
+                    }
+                    Err(e @ TextError::FailedToGetGlyphImage(_)) => {
+                        warn_once!("{e}.");
+                        text_flags.needs_recompute = false;
+                        text_layout_info.clear();
+                    }
+                    Err(
+                        e @ (TextError::FailedToAddGlyph(_)
+                        | TextError::MissingAtlasLayout
+                        | TextError::MissingAtlasTexture
+                        | TextError::InconsistentAtlasState),
+                    ) => {
+                        panic!("Fatal error when processing text: {e}.");
+                    }
+                    Ok(()) => {
+                        text_flags.needs_recompute = false;
+                    }
+                }
             }
+        };
 
-            let physical_node_size = if block.linebreak == LineBreak::NoWrap {
-                // With `NoWrap` set, no constraints are placed on the width of the text.
-                TextBounds::UNBOUNDED
-            } else {
-                let content_box_size = node.content_box().size();
-                TextBounds::new(content_box_size.x, content_box_size.y)
-            };
-
-            match text_pipeline.update_text_layout_info(
-                &mut text_layout_info,
-                &mut font_atlas_set,
-                &mut textures,
-                &mut computed,
-                &mut scale_cx,
-                physical_node_size,
-                block.justify,
-                *hinting,
-            ) {
-                Err(
-                    TextError::NoSuchFont
-                    | TextError::NoSuchFontFamily(_)
-                    | TextError::DegenerateScaleFactor,
-                ) => {
-                    // There was an error processing the text layout, try again next frame
-                    text_flags.needs_recompute = true;
-                }
-                Err(e @ TextError::FailedToGetGlyphImage(_)) => {
-                    warn_once!("{e}.");
-                    text_flags.needs_recompute = false;
-                    text_layout_info.clear();
-                }
-                Err(
-                    e @ (TextError::FailedToAddGlyph(_)
-                    | TextError::MissingAtlasLayout
-                    | TextError::MissingAtlasTexture
-                    | TextError::InconsistentAtlasState),
-                ) => {
-                    panic!("Fatal error when processing text: {e}.");
-                }
-                Ok(()) => {
-                    text_flags.needs_recompute = false;
-                }
+    for item in &mut text_query {
+        // A woken text is taken once, below.
+        if (item.1.is_changed() || item.4.needs_recompute || item.6.is_changed())
+            && woken.is_none_or(|woken| woken.woke(item.0).is_none())
+        {
+            layout(item);
+        }
+    }
+    for (entity, sleep) in woken.into_iter().flat_map(ClosedSubtreeChanges::woken) {
+        if let Ok(item) = text_query.get_mut(entity) {
+            let slept = looks.slept(sleep, ticks.this_run());
+            if slept.changed(&item.1) || item.4.needs_recompute || slept.changed(&item.6) {
+                layout(item);
             }
         }
     }

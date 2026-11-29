@@ -232,20 +232,25 @@ pub fn extract_ui_texture_slices(
                 &ComputedUiTargetCamera,
                 &ImageNode,
             ),
-            Or<(
-                Changed<ComputedNode>,
-                Changed<ComputedStackIndex>,
-                Changed<UiGlobalTransform>,
-                Changed<InheritedVisibility>,
-                Changed<CalculatedClip>,
-                Changed<ComputedUiTargetCamera>,
-                Changed<ImageNode>,
-                // The `bevy_ui::widget::update_image_content_size_system` marks
-                // `ImageNodeSize` as changed to indicate that the image metrics
-                // and/or texture atlas layout changed, so we need to watch for
-                // changes to that component, even though we don't read it.
-                Changed<ImageNodeSize>,
-            )>,
+            (
+                Or<(
+                    Changed<ComputedNode>,
+                    Changed<ComputedStackIndex>,
+                    Changed<UiGlobalTransform>,
+                    Changed<InheritedVisibility>,
+                    Changed<CalculatedClip>,
+                    Changed<ComputedUiTargetCamera>,
+                    Changed<ImageNode>,
+                    // The `bevy_ui::widget::update_image_content_size_system` marks
+                    // `ImageNodeSize` as changed to indicate that the image metrics
+                    // and/or texture atlas layout changed, so we need to watch for
+                    // changes to that component, even though we don't read it.
+                    Changed<ImageNodeSize>,
+                )>,
+                // What sleeps beneath a closed node is not scanned: it is
+                // extracted afresh the frame it wakes.
+                Without<bevy_ui::InClosedSubtree>,
+            ),
         >,
     >,
     unfiltered_slicers_query: Extract<
@@ -269,6 +274,7 @@ pub fn extract_ui_texture_slices(
         mut removed_calculated_clip_query,
         mut removed_computed_ui_target_camera_query,
         mut removed_image_node_query,
+        mut woken_query,
     ): (
         Extract<RemovedComponents<ComputedNode>>,
         Extract<RemovedComponents<ComputedStackIndex>>,
@@ -277,6 +283,7 @@ pub fn extract_ui_texture_slices(
         Extract<RemovedComponents<CalculatedClip>>,
         Extract<RemovedComponents<ComputedUiTargetCamera>>,
         Extract<RemovedComponents<ImageNode>>,
+        Extract<RemovedComponents<bevy_ui::InClosedSubtree>>,
     ),
     mut nodes_processed_this_frame: Local<MainEntityHashSet>,
 ) {
@@ -287,6 +294,12 @@ pub fn extract_ui_texture_slices(
         slicers_query.iter().chain(
             removed_calculated_clip_query
                 .read()
+                // A woken node the scan did not find changed.
+                .chain(
+                    woken_query
+                        .read()
+                        .filter(|&entity| !slicers_query.contains(entity)),
+                )
                 .filter_map(|entity| unfiltered_slicers_query.get(entity).ok()),
         )
     {

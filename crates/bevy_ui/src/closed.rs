@@ -21,21 +21,49 @@
 //! anything draws it. A node moved under a closed one makes it walk once
 //! more for the same reason.
 //!
+//! # What is beneath a closed node sleeps
+//!
+//! Those passes walk the hierarchy; the others scan: a query over every UI
+//! node for what changed. A scan cannot stop at a closed node, so everything
+//! beneath one carries [`InClosedSubtree`] and the scans are filtered
+//! `Without` it: what sleeps is in archetypes the scans do not visit at all.
+//!
+//! The mark goes on the frame *after* the subtree was walked closed: every
+//! scan, the renderer's extraction included, has then seen it once as it is
+//! left. It comes off the frame the subtree opens (or the entity is moved out
+//! of it), and [`ClosedSubtreeChanges::woken`] names the entities woken this
+//! frame, each with the number of the sleep it was in. A scan whose work is
+//! dear (shaping a text) keeps the tick of its own last look at each sleep
+//! ([`SleepLooks`]) and finds what it missed by comparing change ticks with
+//! it ([`Slept`]); one whose work is cheap takes a woken entity as changed.
+//! Opening therefore leaves the world as if nothing had been skipped, and
+//! does nothing again for what did not change meanwhile.
+//!
+//! The mark is on UI entities only (nodes, text spans, ghost nodes), each
+//! reached from the closed node through UI entities only.
+//!
 //! Closing is settled in [`UiSystems::Prepare`](crate::UiSystems::Prepare):
 //! show or hide UI before it, as with any layout input.
 
+#[cfg(feature = "ghost_nodes")]
+use crate::experimental::GhostNode;
 use crate::{Display, Node};
+use bevy_app::{Inherited, Propagate, PropagateOver, PropagateStop};
 use bevy_camera::visibility::Visibility;
 use bevy_ecs::{
     change_detection::DetectChanges,
-    entity::{Entity, EntityHashSet},
+    entity::{Entity, EntityHashMap, EntityHashSet},
     hierarchy::{ChildOf, Children},
-    lifecycle::RemovedComponents,
+    lifecycle::{Insert, RemovedComponents},
+    observer::On,
     prelude::{Component, ReflectComponent, ReflectResource, Resource},
-    query::{Changed, Has, With},
-    system::{Commands, Query, Res, ResMut, SystemParam},
+    query::{Changed, Has, Or, With, Without},
+    system::{Commands, Local, Query, Res, ResMut, SystemParam},
+    world::Ref,
 };
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
+use bevy_text::{InlineBox, TextFont, TextRewatch, TextSpan, TextUnwatched};
+pub use bevy_text::{SleepLooks, Sleeps, Slept};
 
 /// On a UI node nothing beneath which can be displayed (see the
 /// [module docs](self)). Kept by [`update_closed_subtrees`]: read it, do not
@@ -44,6 +72,43 @@ use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 #[component(storage = "SparseSet")]
 #[reflect(Component, Default, Debug, Clone, PartialEq)]
 pub struct ClosedSubtree;
+
+/// On every UI entity beneath a closed node, from the frame after the
+/// subtree was walked closed until the frame it opens (see the
+/// [module docs](self)). Kept by [`update_closed_subtrees`]: read it, do not
+/// insert it.
+///
+/// A query that scans UI nodes for changes filters `Without<InClosedSubtree>`
+/// and, in the frame an entity wakes, finds it in
+/// [`ClosedSubtreeChanges::woken`].
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Reflect)]
+#[component(storage = "SparseSet")]
+#[reflect(Component, Debug, Clone, PartialEq)]
+pub struct InClosedSubtree {
+    /// The number of the sleep the entity is in: the marks of one run of
+    /// [`update_closed_subtrees`] are one sleep.
+    sleep: u32,
+}
+
+impl InClosedSubtree {
+    /// The number of the sleep the entity is in, which a system's
+    /// [`SleepLooks`] knows its last look at.
+    pub fn sleep(&self) -> u32 {
+        self.sleep
+    }
+}
+
+/// How many sleeps begin between two counts of those that are not over.
+const SLEEPS_BETWEEN_COUNTS: u32 = 1024;
+
+/// The mark and its text half: `bevy_text`'s scan knows only its own.
+type Asleep = (InClosedSubtree, TextUnwatched);
+
+/// A UI entity: what [`InClosedSubtree`] goes on and is reached through.
+#[cfg(not(feature = "ghost_nodes"))]
+type UiEntity = Or<(With<Node>, With<TextSpan>, With<InlineBox>)>;
+#[cfg(feature = "ghost_nodes")]
+type UiEntity = Or<(With<Node>, With<TextSpan>, With<InlineBox>, With<GhostNode>)>;
 
 /// Whether the UI passes skip closed subtrees. On by default.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Reflect)]
@@ -56,7 +121,7 @@ impl Default for SkipClosedSubtrees {
     }
 }
 
-/// This frame's closings and openings, for the passes after
+/// This frame's closings, openings and wakings, for the passes after
 /// [`UiSystems::Prepare`](crate::UiSystems::Prepare).
 #[derive(Resource, Debug, Default)]
 pub struct ClosedSubtreeChanges {
@@ -65,6 +130,19 @@ pub struct ClosedSubtreeChanges {
     settling: EntityHashSet,
     /// Nodes opened this frame: their subtrees are synced to taffy afresh.
     opened: EntityHashSet,
+    /// Entities whose [`InClosedSubtree`] came off this frame, each with
+    /// the number of the sleep it was in.
+    woken: EntityHashMap<u32>,
+    /// The same entities, each after the ones above it.
+    woken_from_the_top: Vec<Entity>,
+    /// The sleeps begun: one for each run that marked something.
+    sleeps: Sleeps,
+    /// What is marked on the next run: the closed nodes walked this frame
+    /// (everything beneath them) and the entities that arrived beneath a
+    /// closed node.
+    pending: Vec<Entity>,
+    /// Marked entities given a new parent since the last run.
+    reparented: Vec<Entity>,
 }
 
 impl ClosedSubtreeChanges {
@@ -85,6 +163,28 @@ impl ClosedSubtreeChanges {
     pub fn opened(&self, entity: Entity) -> bool {
         self.opened.contains(&entity)
     }
+
+    /// The entities woken this frame (their [`InClosedSubtree`] came off),
+    /// each with the number of the sleep it was in.
+    pub fn woken(&self) -> impl Iterator<Item = (Entity, u32)> + '_ {
+        self.woken.iter().map(|(&entity, &sleep)| (entity, sleep))
+    }
+
+    /// The number of the sleep `entity` was in, if it woke this frame.
+    pub fn woke(&self, entity: Entity) -> Option<u32> {
+        self.woken.get(&entity).copied()
+    }
+
+    /// The sleeps begun so far: what a system gives its [`SleepLooks`] on
+    /// every run.
+    pub fn sleeps(&self) -> &Sleeps {
+        &self.sleeps
+    }
+
+    /// Whether nothing woke this frame.
+    pub fn none_woke(&self) -> bool {
+        self.woken.is_empty()
+    }
 }
 
 /// What [`update_closed_subtrees`] reads.
@@ -101,12 +201,23 @@ pub struct ClosedSubtreeInputs<'w, 's> {
     >,
     parents: Query<'w, 's, &'static ChildOf>,
     hierarchy: Query<'w, 's, &'static Children>,
-    restyled: Query<'w, 's, Entity, (With<Node>, Changed<Node>)>,
+    // The two scans that what sleeps is left out of: a node restyled or
+    // moved while it sleeps is looked at when it wakes.
+    restyled:
+        Query<'w, 's, (Entity, Ref<'static, Node>), (Changed<Node>, Without<InClosedSubtree>)>,
+    moved:
+        Query<'w, 's, (Entity, Has<Node>), (Changed<ChildOf>, UiEntity, Without<InClosedSubtree>)>,
+    // This one is not: a `Visibility::Visible` beneath a closed hidden root
+    // opens the root at once, and only a scan finds a component written
+    // through.
     reshown: Query<'w, 's, (Entity, &'static Visibility), (With<Node>, Changed<Visibility>)>,
-    moved: Query<'w, 's, Entity, (With<Node>, Changed<ChildOf>)>,
     unparented: RemovedComponents<'w, 's, ChildOf>,
+    unnoded: RemovedComponents<'w, 's, Node>,
     all: Query<'w, 's, Entity, With<Node>>,
     closed: Query<'w, 's, Entity, With<ClosedSubtree>>,
+    asleep: Query<'w, 's, (Entity, &'static InClosedSubtree)>,
+    ui_entities: Query<'w, 's, (), UiEntity>,
+    texts: Query<'w, 's, (), Or<(With<TextFont>, With<TextSpan>, With<InlineBox>)>>,
     settings: Res<'w, SkipClosedSubtrees>,
 }
 
@@ -166,29 +277,259 @@ impl ClosedSubtreeInputs<'_, '_> {
         core::iter::successors(self.parent(entity), |&at| self.parent(at))
             .filter(|&at| self.closed.contains(at))
     }
+
+    /// The number of the sleep `entity` is in, if it sleeps.
+    fn sleep_of(&self, entity: Entity) -> Option<u32> {
+        self.asleep.get(entity).ok().map(|(_, mark)| mark.sleep)
+    }
 }
 
-/// Keeps [`ClosedSubtree`] on the nodes that close their subtrees, and
-/// records this frame's closings and openings in [`ClosedSubtreeChanges`].
+/// One run of [`update_closed_subtrees`]: what it has decided so far.
+struct Run<'a, 'w, 's> {
+    changes: &'a mut ClosedSubtreeChanges,
+    commands: Commands<'w, 's>,
+    rewatch: Option<ResMut<'w, TextRewatch>>,
+    /// The number of the sleep the entities marked on this run are in.
+    sleep: u32,
+    /// Nodes whose closing was settled by a walk of this run.
+    settled: EntityHashSet,
+    /// Entities that arrived beneath a closed node this frame: the scans see
+    /// them once before they are marked.
+    arrived: EntityHashSet,
+    /// Entities marked on this run.
+    marked: EntityHashSet,
+}
+
+impl Run<'_, '_, '_> {
+    /// Returns whether `entity` had not been woken yet.
+    fn wake(&mut self, inputs: &ClosedSubtreeInputs, entity: Entity, sleep: u32) -> bool {
+        if self.changes.woken.insert(entity, sleep).is_some() {
+            return false;
+        }
+        self.changes.woken_from_the_top.push(entity);
+        self.commands.entity(entity).try_remove::<Asleep>();
+        // `detect_text_needs_rerender` looks again at what is text.
+        if let Some(rewatch) = &mut self.rewatch
+            && inputs.texts.contains(entity)
+        {
+            rewatch.woken.push((entity, sleep));
+        }
+        true
+    }
+
+    /// Whether `entity` is closed once this run's commands are applied.
+    fn closed_now(&self, inputs: &ClosedSubtreeInputs, entity: Entity) -> bool {
+        (inputs.closed.contains(entity) || self.changes.settling.contains(&entity))
+            && !self.changes.opened.contains(&entity)
+    }
+
+    /// Whether `entity` is beneath a closed node, with UI entities only in
+    /// between.
+    fn beneath_closed(&self, inputs: &ClosedSubtreeInputs, entity: Entity) -> bool {
+        for at in core::iter::successors(inputs.parent(entity), |&at| inputs.parent(at)) {
+            if self.closed_now(inputs, at) {
+                return true;
+            }
+            if !inputs.ui_entities.contains(at) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Puts `ClosedSubtree` on or takes it off `entity` as its state says, and
+    /// returns whether it closes its subtree.
+    fn settle(&mut self, inputs: &ClosedSubtreeInputs, entity: Entity, rescan: bool) -> bool {
+        let Ok((_, _, closed)) = inputs.nodes.get(entity) else {
+            return false;
+        };
+        let closes = inputs.closes(entity, rescan);
+        if closes && !closed {
+            self.commands.entity(entity).insert(ClosedSubtree);
+            self.changes.settling.insert(entity);
+        } else if !closes && closed {
+            self.commands.entity(entity).remove::<ClosedSubtree>();
+            self.changes.opened.insert(entity);
+        }
+        closes
+    }
+
+    /// Wakes what sleeps from `from` down (or beneath it only), and settles
+    /// each node on the way: a node restyled in its sleep was not looked at.
+    /// Nothing wakes beneath a node that still closes.
+    fn wake_from(&mut self, inputs: &ClosedSubtreeInputs, from: Entity, inclusive: bool) {
+        let mut stack: Vec<Entity> = if inclusive {
+            vec![from]
+        } else {
+            inputs.children(from).collect()
+        };
+        while let Some(at) = stack.pop() {
+            if !inputs.ui_entities.contains(at) {
+                continue;
+            }
+            // Each entity once: a sleeper by being woken, another by being
+            // settled.
+            let first = match inputs.sleep_of(at) {
+                Some(sleep) => self.wake(inputs, at, sleep),
+                None => self.settled.insert(at),
+            };
+            if !first {
+                continue;
+            }
+            if self.settle(inputs, at, true) {
+                // A closed node beneath what woke may never have been walked
+                // closed (it closed while the other hid it): it and the
+                // closed nodes beneath it are walked once now.
+                self.changes.settling.insert(at);
+                let mut beneath: Vec<Entity> = inputs.children(at).collect();
+                while let Some(at) = beneath.pop() {
+                    if inputs.closed.contains(at) {
+                        self.changes.settling.insert(at);
+                    }
+                    beneath.extend(inputs.children(at));
+                }
+            } else {
+                stack.extend(inputs.children(at));
+            }
+        }
+    }
+
+    /// Marks what is beneath `from` and is not marked yet. What sleeps
+    /// already is not looked beneath: whatever arrives there is marked on
+    /// its own.
+    fn mark_below(&mut self, inputs: &ClosedSubtreeInputs, from: Entity) {
+        let mut stack: Vec<Entity> = inputs.children(from).collect();
+        while let Some(at) = stack.pop() {
+            if self.mark(inputs, at) {
+                stack.extend(inputs.children(at));
+            }
+        }
+    }
+
+    /// Marks `entity`, unless it sleeps already, woke or arrived this frame
+    /// (the scans look at those first), or is no UI entity.
+    fn mark(&mut self, inputs: &ClosedSubtreeInputs, entity: Entity) -> bool {
+        if !inputs.ui_entities.contains(entity)
+            || inputs.asleep.contains(entity)
+            || self.changes.woken.contains_key(&entity)
+            || self.arrived.contains(&entity)
+            || !self.marked.insert(entity)
+        {
+            return false;
+        }
+        self.commands
+            .entity(entity)
+            .try_insert((InClosedSubtree { sleep: self.sleep }, TextUnwatched));
+        true
+    }
+}
+
+/// Keeps [`ClosedSubtree`] on the nodes that close their subtrees and
+/// [`InClosedSubtree`] on what is beneath them, and records this frame's
+/// closings, openings and wakings in [`ClosedSubtreeChanges`].
 pub fn update_closed_subtrees(
     mut inputs: ClosedSubtreeInputs,
     mut changes: ResMut<ClosedSubtreeChanges>,
-    mut commands: Commands,
+    commands: Commands,
+    rewatch: Option<ResMut<TextRewatch>>,
 ) {
+    let changes = &mut *changes;
     changes.settling.clear();
     changes.opened.clear();
+    changes.woken.clear();
+    changes.woken_from_the_top.clear();
+    let reparented = core::mem::take(&mut changes.reparented);
+    let pending = core::mem::take(&mut changes.pending);
+    let unparented: Vec<Entity> = inputs.unparented.read().collect();
+    let unnoded: Vec<Entity> = inputs.unnoded.read().collect();
+    let inputs = &inputs;
+    let mut run = Run {
+        sleep: changes.sleeps.begun,
+        changes,
+        commands,
+        rewatch,
+        settled: EntityHashSet::default(),
+        arrived: EntityHashSet::default(),
+        marked: EntityHashSet::default(),
+    };
 
     if !inputs.settings.0 {
         for entity in &inputs.closed {
-            commands.entity(entity).remove::<ClosedSubtree>();
-            changes.opened.insert(entity);
+            run.commands.entity(entity).remove::<ClosedSubtree>();
+            run.changes.opened.insert(entity);
+        }
+        // From the top down, as `woken_from_the_top` promises.
+        let depth = |entity: Entity| {
+            core::iter::successors(inputs.parent(entity), |&at| inputs.parent(at)).count()
+        };
+        let mut asleep: Vec<(usize, Entity, u32)> = inputs
+            .asleep
+            .iter()
+            .map(|(entity, mark)| (depth(entity), entity, mark.sleep))
+            .collect();
+        asleep.sort_unstable();
+        for (_, entity, sleep) in asleep {
+            run.wake(inputs, entity, sleep);
         }
         return;
     }
 
-    let mut candidates: EntityHashSet = inputs.restyled.iter().collect();
-    candidates.extend(inputs.moved.iter());
-    candidates.extend(inputs.unparented.read());
+    let mut candidates: EntityHashSet = EntityHashSet::default();
+    // Entities that came to where they are since the last run, and those of
+    // them that are nodes given a new parent.
+    let mut arrivals: Vec<Entity> = Vec::new();
+    let mut moved_nodes: Vec<Entity> = Vec::new();
+
+    // Each walk wakes from the top down, but a sleeper moved this frame may
+    // be woken before what is now above it.
+    let mut woken_out_of_order = false;
+
+    // A sleeper given a new parent, made a root, or left with something
+    // that is no node above it, is no longer where it fell asleep: it wakes,
+    // with what sleeps beneath it. If it is beneath a closed node still, it
+    // is marked again once the scans have looked at it.
+    for entity in reparented {
+        if inputs.asleep.contains(entity) {
+            woken_out_of_order = true;
+            run.wake_from(inputs, entity, true);
+            arrivals.push(entity);
+            if inputs.nodes.contains(entity) {
+                moved_nodes.push(entity);
+            }
+        }
+    }
+    for &entity in &unparented {
+        if inputs.asleep.contains(entity) {
+            woken_out_of_order = true;
+            run.wake_from(inputs, entity, true);
+        }
+    }
+    for entity in unnoded {
+        if let Some(sleep) = inputs.sleep_of(entity) {
+            run.wake(inputs, entity, sleep);
+        }
+        for child in inputs.children(entity) {
+            if inputs.asleep.contains(child) {
+                woken_out_of_order = true;
+                run.wake_from(inputs, child, true);
+            }
+        }
+    }
+
+    for (entity, node) in &inputs.restyled {
+        candidates.insert(entity);
+        if node.is_added() {
+            arrivals.push(entity);
+        }
+    }
+    for (entity, is_node) in &inputs.moved {
+        if is_node {
+            candidates.insert(entity);
+            moved_nodes.push(entity);
+        }
+        arrivals.push(entity);
+    }
+    candidates.extend(unparented);
     if inputs.settings.is_changed() {
         candidates.extend(inputs.all.iter());
     }
@@ -207,38 +548,177 @@ pub fn update_closed_subtrees(
     }
 
     for entity in candidates {
-        let Ok((_, _, closed)) = inputs.nodes.get(entity) else {
-            continue;
-        };
-        let closes = inputs.closes(entity, rescan.contains(&entity));
-        if closes && !closed {
-            commands.entity(entity).insert(ClosedSubtree);
-            changes.settling.insert(entity);
-        } else if !closes && closed {
-            commands.entity(entity).remove::<ClosedSubtree>();
-            changes.opened.insert(entity);
+        if !run.settled.contains(&entity) && !run.changes.woken.contains_key(&entity) {
+            run.settle(inputs, entity, rescan.contains(&entity));
         }
     }
 
-    // A closed node beneath one that opened may never have been walked
-    // closed (it closed while the other hid it): walk it once now.
-    let opened: Vec<Entity> = changes.opened.iter().copied().collect();
+    // What sleeps beneath a node that opened wakes. A closed node beneath
+    // one that opened may never have been walked closed (it closed while the
+    // other hid it): `wake_from` has it walked once now.
+    let opened: Vec<Entity> = run.changes.opened.iter().copied().collect();
     for entity in opened {
-        let mut stack: Vec<Entity> = inputs.children(entity).collect();
-        while let Some(at) = stack.pop() {
-            if inputs.closed.contains(at) {
-                changes.settling.insert(at);
-            }
-            stack.extend(inputs.children(at));
-        }
+        run.wake_from(inputs, entity, false);
+    }
+
+    if woken_out_of_order {
+        run.changes
+            .woken_from_the_top
+            .sort_by_cached_key(|&entity| {
+                core::iter::successors(inputs.parent(entity), |&at| inputs.parent(at)).count()
+            });
     }
 
     // A node moved beneath a closed one still holds the geometry, clip and
     // stack index it had where it was: walk those closed nodes once more.
-    let moved: Vec<Entity> = inputs.moved.iter().collect();
-    for entity in moved {
+    for entity in moved_nodes {
         let closed: Vec<Entity> = inputs.closed_ancestors(entity).collect();
-        changes.settling.extend(closed);
+        run.changes.settling.extend(closed);
+    }
+    // And what arrived beneath a closed node sleeps from the next run on,
+    // when every scan has looked at it where it is.
+    let mut pending_next: Vec<Entity> = Vec::new();
+    for entity in arrivals {
+        if run.beneath_closed(inputs, entity) {
+            run.arrived.insert(entity);
+            pending_next.push(entity);
+        }
+    }
+
+    // What was walked closed a frame ago, or arrived beneath a closed node
+    // then, has been seen by every scan since: it sleeps now.
+    for entity in pending {
+        if run.closed_now(inputs, entity) {
+            run.mark_below(inputs, entity);
+        }
+        if run.beneath_closed(inputs, entity) && run.mark(inputs, entity) {
+            run.mark_below(inputs, entity);
+        }
+    }
+
+    pending_next.extend(run.changes.settling.iter().copied());
+    run.changes.pending = pending_next;
+    // The marks of this run are one sleep: every scan's last look at them
+    // was its last run.
+    let sleeps = &mut run.changes.sleeps;
+    if !run.marked.is_empty() {
+        sleeps.begun += 1;
+    }
+    // Now and then, which of the sleeps are not over: a scan keeps a tick
+    // for each, and forgets the others.
+    if sleeps.begun - sleeps.counted_at >= SLEEPS_BETWEEN_COUNTS {
+        sleeps.live.clear();
+        sleeps
+            .live
+            .extend(inputs.asleep.iter().map(|(_, mark)| mark.sleep));
+        // The marks of this run are not on yet.
+        if !run.marked.is_empty() {
+            sleeps.live.push(run.sleep);
+        }
+        sleeps.live.sort_unstable();
+        sleeps.live.dedup();
+        sleeps.counted_at = sleeps.begun;
+    }
+    if let Some(rewatch) = &mut run.rewatch
+        && rewatch.sleeps != *sleeps
+    {
+        rewatch.sleeps.clone_from(sleeps);
+    }
+}
+
+/// Notes a sleeper given a new parent: nothing scans what sleeps for a
+/// changed [`ChildOf`], and [`update_closed_subtrees`] wakes it.
+pub(crate) fn note_reparented_sleeper(
+    event: On<Insert<ChildOf>>,
+    asleep: Query<(), With<InClosedSubtree>>,
+    mut changes: ResMut<ClosedSubtreeChanges>,
+) {
+    if asleep.contains(event.entity) {
+        changes.reparented.push(event.entity);
+    }
+}
+
+/// Brings what woke this frame back in line with what
+/// [`HierarchyPropagatePlugin`](bevy_app::HierarchyPropagatePlugin) propagates:
+/// the plugin is filtered `Without<InClosedSubtree>`, so a value that changed
+/// above a sleeper, or a sleeper given another parent, left it with what it
+/// had.
+///
+/// Each woken entity is compared with its parent and only a difference is
+/// written; the plugin's own systems, which run after this one, then see the
+/// entity as they see any other.
+pub fn repropagate_woken<C: Component + Clone + PartialEq>(
+    changes: Res<ClosedSubtreeChanges>,
+    state: Query<(
+        Option<&Inherited<C>>,
+        Option<&C>,
+        Has<Propagate<C>>,
+        Has<PropagateStop<C>>,
+        Has<PropagateOver<C>>,
+        Option<&ChildOf>,
+    )>,
+    mut commands: Commands,
+    mut rewritten: Local<EntityHashMap<Option<C>>>,
+) {
+    // What this run gives an entity in place of what it holds: looked up for
+    // a parent, which comes before its children.
+    rewritten.clear();
+    // The last parent looked at, with what its children inherit from it:
+    // siblings come one after another.
+    let mut last_parent: Option<(Entity, Option<&C>)> = None;
+    for &entity in &changes.woken_from_the_top {
+        let Ok((inherited, output, is_source, _, is_passed_over, child_of)) = state.get(entity)
+        else {
+            continue;
+        };
+        let current = inherited.map(|inherited| &inherited.0);
+        // What a parent passes to its children, as it holds it now.
+        let passes = |parent: Entity| {
+            let (inherited, _, _, stops, ..) = state.get(parent).ok()?;
+            if stops {
+                None
+            } else {
+                inherited.map(|inherited| &inherited.0)
+            }
+        };
+        let want = if is_source {
+            // `update_source` is not filtered: a source holds its own value.
+            current
+        } else if let Some(parent) = child_of.map(ChildOf::parent) {
+            if rewritten.is_empty() {
+                match last_parent {
+                    Some((last, passed)) if last == parent => passed,
+                    _ => {
+                        let passed = passes(parent);
+                        last_parent = Some((parent, passed));
+                        passed
+                    }
+                }
+            } else {
+                match rewritten.get(&parent) {
+                    Some(_) if state.get(parent).is_ok_and(|parent| parent.3) => None,
+                    Some(rewritten) => rewritten.as_ref(),
+                    None => passes(parent),
+                }
+            }
+        } else {
+            None
+        };
+        match want {
+            // An insert of the value it holds still marks it changed, which
+            // is how the output is written again where only that is stale.
+            Some(value) if want != current || (!is_passed_over && output != Some(value)) => {
+                commands.entity(entity).try_insert(Inherited(value.clone()));
+            }
+            None if current.is_some() => {
+                commands.entity(entity).try_remove::<Inherited<C>>();
+            }
+            _ => {}
+        }
+        if want != current {
+            let want = want.cloned();
+            rewritten.insert(entity, want);
+        }
     }
 }
 
@@ -622,6 +1102,1589 @@ mod tests {
                     .collect()
             };
             assert_eq!(order(skipping.world()), order(reference.world()));
+        }
+    }
+
+    /// What sleeps beneath a closed node, in the whole of `UiPlugin`'s
+    /// schedule: every scan that leaves the sleepers out, and what each owes
+    /// one that wakes.
+    mod sleeping {
+        use crate::{
+            prelude::*,
+            widget::{ImageNodeSize, TextNodeFlags},
+            CalculatedClip, ClosedSubtree, ClosedSubtreeChanges, ContentSize, ExternalLayout,
+            InClosedSubtree, SkipClosedSubtrees, UiPlugin, UiStack, UiSystems,
+        };
+        use bevy_a11y::AccessibilityNode;
+        use bevy_app::{App, PostUpdate, TaskPoolPlugin};
+        use bevy_asset::{AssetApp, AssetId, AssetPlugin, Assets, Handle};
+        use bevy_camera::{
+            visibility::{InheritedVisibility, Visibility},
+            Camera, Camera2d, ComputedCameraValues, RenderTargetInfo, Viewport,
+        };
+        use bevy_ecs::{change_detection::Tick, entity::EntityHashSet, prelude::*};
+        use bevy_image::{Image, TextureAtlasLayout};
+        use bevy_math::{Affine2, UVec2, Vec2};
+        use bevy_text::{
+            ComputedTextBlock, EmSize, Font, FontSize, TextFont, TextLayoutInfo, TextSpan,
+            TextUnwatched,
+        };
+        use bevy_utils::prelude::default;
+
+        fn app(skip: bool) -> App {
+            let mut app = App::new();
+            app.add_plugins((
+                TaskPoolPlugin::default(),
+                AssetPlugin::default(),
+                bevy_time::TimePlugin,
+                bevy_input::InputPlugin,
+            ));
+            app.init_asset::<Image>()
+                .init_asset::<TextureAtlasLayout>()
+                .add_plugins(bevy_text::TextPlugin);
+            #[cfg(feature = "bevy_picking")]
+            app.add_plugins((bevy_picking::PickingPlugin, bevy_picking::InteractionPlugin));
+            app.add_plugins(UiPlugin);
+            app.add_systems(PostUpdate, propagate_visibility.before(UiSystems::Prepare));
+            app.world_mut()
+                .resource_mut::<Assets<Font>>()
+                .insert(
+                    AssetId::default(),
+                    Font::from_bytes(
+                        include_bytes!("../../bevy_text/src/FiraMono-subset.ttf").to_vec(),
+                    ),
+                )
+                .unwrap();
+            app.insert_resource(SkipClosedSubtrees(skip));
+            app.world_mut().spawn((Camera2d, camera(1.)));
+            app
+        }
+
+        fn camera(scale_factor: f32) -> Camera {
+            Camera {
+                computed: ComputedCameraValues {
+                    target_info: Some(RenderTargetInfo {
+                        physical_size: UVec2::new(800, 600),
+                        scale_factor,
+                    }),
+                    ..default()
+                },
+                viewport: Some(Viewport {
+                    physical_size: UVec2::new(800, 600),
+                    ..default()
+                }),
+                ..default()
+            }
+        }
+
+        /// A screen: a root, a panel, and in it a text with a span, an
+        /// image and a bordered box.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        struct Screen {
+            root: Entity,
+            panel: Entity,
+            label: Entity,
+            span: Entity,
+            icon: Entity,
+            cell: Entity,
+        }
+
+        impl Screen {
+            fn beneath_root(&self) -> [Entity; 5] {
+                [self.panel, self.label, self.span, self.icon, self.cell]
+            }
+
+            fn beneath_panel(&self) -> [Entity; 4] {
+                [self.label, self.span, self.icon, self.cell]
+            }
+        }
+
+        /// Stands in for `bevy_camera`'s visibility propagation, whose
+        /// plugin wants the mesh assets.
+        fn propagate_visibility(
+            roots: Query<Entity, (With<Node>, Without<ChildOf>)>,
+            children: Query<&Children>,
+            mut nodes: Query<(&Visibility, &mut InheritedVisibility)>,
+        ) {
+            let mut stack: Vec<(Entity, bool)> = roots.iter().map(|root| (root, true)).collect();
+            while let Some((entity, parent_visible)) = stack.pop() {
+                let Ok((visibility, mut inherited)) = nodes.get_mut(entity) else {
+                    continue;
+                };
+                let visible = match visibility {
+                    Visibility::Inherited => parent_visible,
+                    Visibility::Visible => true,
+                    Visibility::Hidden => false,
+                };
+                if inherited.get() != visible {
+                    *inherited = if visible {
+                        InheritedVisibility::VISIBLE
+                    } else {
+                        InheritedVisibility::HIDDEN
+                    };
+                }
+                if let Ok(below) = children.get(entity) {
+                    stack.extend(below.iter().map(|child| (child, visible)));
+                }
+            }
+        }
+
+        fn image(world: &mut World, size: u32) -> Handle<Image> {
+            let mut image = Image::default();
+            image.texture_descriptor.size.width = size;
+            image.texture_descriptor.size.height = size;
+            world.resource_mut::<Assets<Image>>().add(image)
+        }
+
+        fn screen(world: &mut World, left: f32) -> Screen {
+            let picture = image(world, 8);
+            let span = world.spawn(TextSpan::new(" there")).id();
+            let label = world.spawn(Text::new("hello")).add_child(span).id();
+            let icon = world.spawn(ImageNode::new(picture)).id();
+            let cell = world
+                .spawn(Node {
+                    width: Val::Px(30.),
+                    height: Val::Px(20.),
+                    border: UiRect::all(Val::Px(2.)),
+                    ..default()
+                })
+                .id();
+            let panel = world
+                .spawn(Node {
+                    flex_direction: FlexDirection::Column,
+                    width: Val::Px(300.),
+                    height: Val::Px(200.),
+                    overflow: Overflow::clip(),
+                    ..default()
+                })
+                .add_children(&[label, icon, cell])
+                .id();
+            let root = world
+                .spawn(Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(left),
+                    width: Val::Px(400.),
+                    height: Val::Px(300.),
+                    ..default()
+                })
+                .add_child(panel)
+                .id();
+            Screen {
+                root,
+                panel,
+                label,
+                span,
+                icon,
+                cell,
+            }
+        }
+
+        fn sleeps(world: &World, entity: Entity) -> bool {
+            let sleeps = world.get::<InClosedSubtree>(entity).is_some();
+            // The two halves of the mark go on and come off together.
+            assert_eq!(sleeps, world.get::<TextUnwatched>(entity).is_some());
+            sleeps
+        }
+
+        fn woke(world: &World, entity: Entity) -> bool {
+            world
+                .resource::<ClosedSubtreeChanges>()
+                .woke(entity)
+                .is_some()
+        }
+
+        fn hide(world: &mut World, entity: Entity) {
+            world.entity_mut(entity).insert(Visibility::Hidden);
+        }
+
+        fn show(world: &mut World, entity: Entity) {
+            world.entity_mut(entity).insert(Visibility::Inherited);
+        }
+
+        fn collapse(world: &mut World, entity: Entity) {
+            world.get_mut::<Node>(entity).unwrap().display = Display::None;
+        }
+
+        fn expand(world: &mut World, entity: Entity) {
+            world.get_mut::<Node>(entity).unwrap().display = Display::Flex;
+        }
+
+        /// The tick `T` was last written at on `entity`: the work a system
+        /// did there leaves its tick.
+        fn written<T: Component>(world: &World, entity: Entity) -> Tick {
+            world
+                .entity(entity)
+                .get_change_ticks::<T>()
+                .unwrap_or_else(|| panic!("{entity} has no such component"))
+                .changed
+        }
+
+        #[test]
+        fn what_is_beneath_a_closed_node_sleeps_from_the_frame_after_it_closed() {
+            let mut app = app(true);
+            let hidden = screen(app.world_mut(), 0.);
+            let collapsed = screen(app.world_mut(), 0.);
+            let open = screen(app.world_mut(), 0.);
+            app.update();
+            for s in [hidden, collapsed, open] {
+                for entity in s.beneath_root() {
+                    assert!(!sleeps(app.world(), entity));
+                }
+            }
+
+            hide(app.world_mut(), hidden.root);
+            collapse(app.world_mut(), collapsed.panel);
+            app.update();
+            // The frame they close they are walked closed, and every scan
+            // sees them once more: nothing sleeps yet.
+            assert!(app.world().get::<ClosedSubtree>(hidden.root).is_some());
+            assert!(app.world().get::<ClosedSubtree>(collapsed.panel).is_some());
+            for s in [hidden, collapsed, open] {
+                for entity in s.beneath_root() {
+                    assert!(!sleeps(app.world(), entity));
+                }
+            }
+
+            app.update();
+            // The closed node itself does not sleep, nor what is above it;
+            // everything beneath it does, the span included.
+            assert!(!sleeps(app.world(), hidden.root));
+            for entity in hidden.beneath_root() {
+                assert!(sleeps(app.world(), entity), "{entity}");
+            }
+            assert!(!sleeps(app.world(), collapsed.root));
+            assert!(!sleeps(app.world(), collapsed.panel));
+            for entity in collapsed.beneath_panel() {
+                assert!(sleeps(app.world(), entity), "{entity}");
+            }
+            for entity in open.beneath_root() {
+                assert!(!sleeps(app.world(), entity));
+            }
+            app.update();
+            assert!(app.world().resource::<ClosedSubtreeChanges>().none_woke());
+
+            show(app.world_mut(), hidden.root);
+            expand(app.world_mut(), collapsed.panel);
+            app.update();
+            for (s, beneath) in [
+                (hidden, &hidden.beneath_root()[..]),
+                (collapsed, &collapsed.beneath_panel()[..]),
+            ] {
+                assert!(!woke(app.world(), s.root));
+                for &entity in beneath {
+                    assert!(!sleeps(app.world(), entity), "{entity}");
+                    assert!(woke(app.world(), entity), "{entity}");
+                }
+            }
+            app.update();
+            assert!(app.world().resource::<ClosedSubtreeChanges>().none_woke());
+        }
+
+        /// What a frame leaves on a node that anything later reads.
+        fn state(world: &World, entity: Entity) -> String {
+            let e = world.entity(entity);
+            format!(
+                "{:?}",
+                (
+                    e.get::<ComputedNode>(),
+                    e.get::<UiGlobalTransform>(),
+                    e.get::<CalculatedClip>(),
+                    e.get::<EmSize>(),
+                    e.get::<ComputedUiTargetCamera>(),
+                    e.get::<ComputedUiRenderTargetInfo>(),
+                    e.get::<ImageNodeSize>(),
+                    e.get::<TextNodeFlags>(),
+                    e.get::<TextLayoutInfo>().map(|info| (
+                        info.size,
+                        info.glyphs.len(),
+                        info.run_geometry.len()
+                    )),
+                    e.get::<ComputedTextBlock>()
+                        .map(|block| block.entities().len()),
+                    e.get::<InheritedVisibility>(),
+                )
+            )
+        }
+
+        fn closed_above(world: &World, entity: Entity) -> bool {
+            core::iter::successors(world.get::<ChildOf>(entity), |at| {
+                world.get::<ChildOf>(at.parent())
+            })
+            .any(|at| world.get::<ClosedSubtree>(at.parent()).is_some())
+        }
+
+        /// Asserts that every node of `skipping` not beneath a closed node (or
+        /// every node, with `all`) is as it is in `reference`, and stacked
+        /// in the same order. A closed root is not compared either: nothing
+        /// of it is laid out until it opens.
+        fn assert_same(skipping: &mut App, reference: &mut App, all: bool, step: &str) {
+            let nodes: Vec<Entity> = skipping
+                .world_mut()
+                .query_filtered::<Entity, With<Node>>()
+                .iter(skipping.world())
+                .collect();
+            let mut compared = EntityHashSet::default();
+            for entity in nodes {
+                let closed_root = skipping.world().get::<ClosedSubtree>(entity).is_some()
+                    && skipping.world().get::<ChildOf>(entity).is_none();
+                if !all && (closed_root || closed_above(skipping.world(), entity)) {
+                    continue;
+                }
+                compared.insert(entity);
+                assert_eq!(
+                    state(skipping.world(), entity),
+                    state(reference.world(), entity),
+                    "{entity} after {step}"
+                );
+            }
+            let order = |world: &World| -> Vec<Entity> {
+                world
+                    .resource::<UiStack>()
+                    .uinodes
+                    .iter()
+                    .copied()
+                    .filter(|entity| compared.contains(entity))
+                    .collect()
+            };
+            assert_eq!(
+                order(skipping.world()),
+                order(reference.world()),
+                "after {step}"
+            );
+        }
+
+        /// Two apps given the same steps, one skipping and one not: the
+        /// second is what the first has to equal.
+        struct Pair {
+            skipping: App,
+            reference: App,
+        }
+
+        impl Pair {
+            fn new() -> Self {
+                Self {
+                    skipping: app(true),
+                    reference: app(false),
+                }
+            }
+
+            fn each<T: PartialEq + core::fmt::Debug>(
+                &mut self,
+                mut step: impl FnMut(&mut World) -> T,
+            ) -> T {
+                let a = step(self.skipping.world_mut());
+                let b = step(self.reference.world_mut());
+                assert_eq!(a, b);
+                a
+            }
+
+            fn update(&mut self) {
+                self.skipping.update();
+                self.reference.update();
+            }
+
+            /// Asserts that what is displayed is the same in both.
+            fn same_displayed(&mut self, step: &str) {
+                assert_same(&mut self.skipping, &mut self.reference, false, step);
+            }
+
+            /// Asserts that everything is the same in both.
+            fn same(&mut self, step: &str) {
+                assert_same(&mut self.skipping, &mut self.reference, true, step);
+            }
+        }
+
+        fn closed_screen(pair: &mut Pair, by_display: bool) -> Screen {
+            let s = pair.each(|world| screen(world, 0.));
+            pair.update();
+            pair.each(|world| {
+                if by_display {
+                    collapse(world, s.panel);
+                } else {
+                    hide(world, s.root);
+                }
+            });
+            pair.update();
+            pair.update();
+            pair.update();
+            assert!(sleeps(pair.skipping.world(), s.label));
+            assert!(!sleeps(pair.reference.world(), s.label));
+            s
+        }
+
+        fn open_screen(pair: &mut Pair, s: Screen, by_display: bool) {
+            pair.each(|world| {
+                if by_display {
+                    expand(world, s.panel);
+                } else {
+                    show(world, s.root);
+                }
+            });
+        }
+
+        /// `measure_text_system`: a text written in its sleep is measured the
+        /// frame it wakes, and one that was not is not measured again.
+        #[test]
+        fn a_text_written_in_its_sleep_is_measured_when_it_wakes_and_no_other() {
+            for by_display in [false, true] {
+                let mut pair = Pair::new();
+                let s = closed_screen(&mut pair, by_display);
+                let other = pair.each(|world| {
+                    let other = world.spawn(Text::new("unchanged")).id();
+                    world.entity_mut(s.panel).add_child(other);
+                    other
+                });
+                pair.update();
+                pair.update();
+                pair.update();
+                let world = pair.skipping.world();
+                assert!(sleeps(world, other));
+                // A measure is set in `ContentSize` by nothing else.
+                let before = [s.label, other].map(|text| written::<ContentSize>(world, text));
+
+                pair.each(|world| {
+                    world.get_mut::<Text>(s.label).unwrap().0 = "a longer text".into();
+                });
+                pair.update();
+                pair.update();
+                // Asleep, nothing measures it.
+                let world = pair.skipping.world();
+                assert_eq!(written::<ContentSize>(world, s.label), before[0]);
+                assert_ne!(
+                    written::<ContentSize>(pair.reference.world(), s.label),
+                    written::<ContentSize>(world, s.label)
+                );
+
+                open_screen(&mut pair, s, by_display);
+                pair.update();
+                pair.same("opening");
+                let world = pair.skipping.world();
+                assert_ne!(written::<ContentSize>(world, s.label), before[0]);
+                // The text nobody wrote was not shaped again.
+                assert_eq!(written::<ContentSize>(world, other), before[1]);
+            }
+        }
+
+        /// What is written between a scan's last look and the mark going on
+        /// (the frame after the subtree closed, before that frame's scans) is
+        /// written in its sleep too: each scan compares with its own last
+        /// look, not with when the mark went on.
+        #[test]
+        fn what_is_written_just_before_it_falls_asleep_is_seen_when_it_wakes() {
+            for by_display in [false, true] {
+                let mut pair = Pair::new();
+                let s = pair.each(|world| screen(world, 0.));
+                pair.update();
+                pair.each(|world| {
+                    if by_display {
+                        collapse(world, s.panel);
+                    } else {
+                        hide(world, s.root);
+                    }
+                });
+                pair.update();
+                assert!(!sleeps(pair.skipping.world(), s.label));
+                let measured = written::<ContentSize>(pair.skipping.world(), s.label);
+                pair.each(|world| {
+                    world.get_mut::<Text>(s.label).unwrap().0 = "written late".into();
+                    world.get_mut::<TextSpan>(s.span).unwrap().0 = " and its span".into();
+                    world.get_mut::<TextFont>(s.label).unwrap().font_size = FontSize::Px(33.);
+                    world.get_mut::<Node>(s.cell).unwrap().width = Val::Px(77.);
+                    let larger = image(world, 32);
+                    world.get_mut::<ImageNode>(s.icon).unwrap().image = larger;
+                });
+                pair.update();
+                // It fell asleep with all of that unseen.
+                assert!(sleeps(pair.skipping.world(), s.label));
+                assert_eq!(
+                    written::<ContentSize>(pair.skipping.world(), s.label),
+                    measured
+                );
+                pair.update();
+                open_screen(&mut pair, s, by_display);
+                pair.update();
+                pair.same("opening");
+                let world = pair.skipping.world();
+                assert_ne!(written::<ContentSize>(world, s.label), measured);
+                assert_eq!(world.get::<EmSize>(s.label).unwrap().0, 33.);
+                assert_eq!(
+                    world.get::<ImageNodeSize>(s.icon).unwrap().size(),
+                    UVec2::splat(32)
+                );
+                assert_eq!(world.get::<ComputedNode>(s.cell).unwrap().size().x, 77.);
+            }
+        }
+
+        /// `detect_text_needs_rerender`: a span or a font written in its sleep
+        /// has its block measured the frame it wakes, and no other block.
+        #[test]
+        fn a_span_written_in_its_sleep_has_its_block_measured_when_it_wakes() {
+            let edits: [&dyn Fn(&mut World, Screen); 4] = [
+                &|world, s| {
+                    world.get_mut::<TextSpan>(s.span).unwrap().0 = " everybody".into();
+                },
+                &|world, s| {
+                    world.get_mut::<TextFont>(s.span).unwrap().font_size = FontSize::Px(31.);
+                },
+                &|world, s| {
+                    world.get_mut::<TextFont>(s.label).unwrap().font_size = FontSize::Px(31.);
+                },
+                &|world, s| {
+                    let span = world.spawn(TextSpan::new(" and more")).id();
+                    world.entity_mut(s.label).add_child(span);
+                },
+            ];
+            for edit in edits {
+                let mut pair = Pair::new();
+                let s = closed_screen(&mut pair, false);
+                let other = pair.each(|world| {
+                    let span = world.spawn(TextSpan::new(" span")).id();
+                    let other = world.spawn(Text::new("unchanged")).add_child(span).id();
+                    world.entity_mut(s.panel).add_child(other);
+                    other
+                });
+                pair.update();
+                pair.update();
+                pair.update();
+                let before = [s.label, other]
+                    .map(|text| written::<ContentSize>(pair.skipping.world(), text));
+
+                pair.each(|world| edit(world, s));
+                pair.update();
+                pair.update();
+                pair.update();
+                assert_eq!(
+                    written::<ContentSize>(pair.skipping.world(), s.label),
+                    before[0]
+                );
+
+                open_screen(&mut pair, s, false);
+                pair.update();
+                pair.same("opening");
+                let world = pair.skipping.world();
+                assert_ne!(written::<ContentSize>(world, s.label), before[0]);
+                assert_eq!(written::<ContentSize>(world, other), before[1]);
+            }
+        }
+
+        /// `text_system`: a text beneath a hidden root, which keeps its
+        /// geometry, is not laid out again for having been closed; one whose
+        /// box changed in its sleep is.
+        #[test]
+        fn a_text_is_laid_out_again_only_if_something_of_it_changed_in_its_sleep() {
+            let mut pair = Pair::new();
+            let s = closed_screen(&mut pair, false);
+            let before = written::<TextLayoutInfo>(pair.skipping.world(), s.label);
+            open_screen(&mut pair, s, false);
+            pair.update();
+            pair.same("opening unchanged");
+            assert_eq!(
+                written::<TextLayoutInfo>(pair.skipping.world(), s.label),
+                before
+            );
+
+            pair.each(|world| hide(world, s.root));
+            pair.update();
+            pair.update();
+            pair.update();
+            assert!(sleeps(pair.skipping.world(), s.label));
+            // Its owner gives it another box while it sleeps.
+            pair.each(|world| {
+                world.entity_mut(s.label).insert(ExternalLayout);
+            });
+            pair.update();
+            pair.each(|world| {
+                world.get_mut::<ComputedNode>(s.label).unwrap().size = Vec2::new(31., 77.);
+            });
+            pair.update();
+            pair.update();
+            let before = written::<TextLayoutInfo>(pair.skipping.world(), s.label);
+            open_screen(&mut pair, s, false);
+            pair.update();
+            pair.same("opening with another box");
+            assert_ne!(
+                written::<TextLayoutInfo>(pair.skipping.world(), s.label),
+                before
+            );
+        }
+
+        /// `sync_font_size_to_em_size`.
+        #[test]
+        fn a_font_size_set_in_its_sleep_is_the_em_size_when_it_wakes() {
+            let mut pair = Pair::new();
+            let s = closed_screen(&mut pair, false);
+            let before = *pair.skipping.world().get::<EmSize>(s.label).unwrap();
+            pair.each(|world| {
+                world.get_mut::<TextFont>(s.label).unwrap().font_size = FontSize::Px(44.);
+            });
+            pair.update();
+            pair.update();
+            assert_eq!(
+                *pair.skipping.world().get::<EmSize>(s.label).unwrap(),
+                before
+            );
+            assert_eq!(
+                pair.reference.world().get::<EmSize>(s.label).unwrap().0,
+                44.
+            );
+            let unchanged = written::<EmSize>(pair.skipping.world(), s.cell);
+            open_screen(&mut pair, s, false);
+            pair.update();
+            pair.same("opening");
+            assert_eq!(pair.skipping.world().get::<EmSize>(s.label).unwrap().0, 44.);
+            assert_eq!(written::<EmSize>(pair.skipping.world(), s.cell), unchanged);
+        }
+
+        /// `update_image_content_size_system`.
+        #[test]
+        fn an_image_set_in_its_sleep_is_sized_when_it_wakes_and_no_other() {
+            let mut pair = Pair::new();
+            let s = closed_screen(&mut pair, false);
+            let other = pair.each(|world| {
+                let picture = image(world, 8);
+                let other = world.spawn(ImageNode::new(picture)).id();
+                world.entity_mut(s.panel).add_child(other);
+                other
+            });
+            pair.update();
+            pair.update();
+            pair.update();
+            assert!(sleeps(pair.skipping.world(), other));
+            let before =
+                [s.icon, other].map(|image| written::<ContentSize>(pair.skipping.world(), image));
+            pair.each(|world| {
+                let larger = image(world, 32);
+                world.get_mut::<ImageNode>(s.icon).unwrap().image = larger;
+            });
+            pair.update();
+            pair.update();
+            let world = pair.skipping.world();
+            assert_eq!(
+                world.get::<ImageNodeSize>(s.icon).unwrap().size(),
+                UVec2::splat(8)
+            );
+            assert_eq!(written::<ContentSize>(world, s.icon), before[0]);
+            open_screen(&mut pair, s, false);
+            pair.update();
+            pair.same("opening");
+            let world = pair.skipping.world();
+            assert_eq!(
+                world.get::<ImageNodeSize>(s.icon).unwrap().size(),
+                UVec2::splat(32)
+            );
+            assert_ne!(written::<ContentSize>(world, s.icon), before[0]);
+            assert_eq!(written::<ContentSize>(world, other), before[1]);
+        }
+
+        /// `ui_layout_system`'s sync of nodes to the layout tree.
+        #[test]
+        fn a_node_restyled_in_its_sleep_is_laid_out_so_when_it_wakes() {
+            for by_display in [false, true] {
+                let mut pair = Pair::new();
+                let s = closed_screen(&mut pair, by_display);
+                pair.each(|world| {
+                    world.get_mut::<Node>(s.cell).unwrap().width = Val::Px(77.);
+                });
+                pair.update();
+                pair.update();
+                assert_ne!(
+                    pair.skipping
+                        .world()
+                        .get::<ComputedNode>(s.cell)
+                        .unwrap()
+                        .size()
+                        .x,
+                    77.
+                );
+                open_screen(&mut pair, s, by_display);
+                pair.update();
+                pair.same("opening");
+                assert_eq!(
+                    pair.skipping
+                        .world()
+                        .get::<ComputedNode>(s.cell)
+                        .unwrap()
+                        .size()
+                        .x,
+                    77.
+                );
+            }
+        }
+
+        /// `ui_layout_system`: a node marked `ExternalLayout` in its sleep
+        /// leaves the layout when it wakes, and one whose mark came off is in
+        /// it again.
+        #[test]
+        fn a_node_given_to_another_layout_in_its_sleep_leaves_this_one_when_it_wakes() {
+            let mut pair = Pair::new();
+            let s = closed_screen(&mut pair, false);
+            let row = pair
+                .skipping
+                .world()
+                .get::<UiGlobalTransform>(s.cell)
+                .unwrap()
+                .translation;
+            pair.each(|world| {
+                world.entity_mut(s.icon).insert(ExternalLayout);
+            });
+            pair.update();
+            pair.update();
+            open_screen(&mut pair, s, false);
+            pair.update();
+            pair.same("opening");
+            // The cell took the room the image had in the column.
+            assert!(
+                pair.skipping
+                    .world()
+                    .get::<UiGlobalTransform>(s.cell)
+                    .unwrap()
+                    .translation
+                    .y
+                    < row.y
+            );
+
+            pair.each(|world| hide(world, s.root));
+            pair.update();
+            pair.update();
+            pair.update();
+            pair.each(|world| {
+                world.entity_mut(s.icon).remove::<ExternalLayout>();
+            });
+            pair.update();
+            pair.update();
+            // The image is laid out here again: this layout writes its place.
+            pair.each(|world| {
+                *world.get_mut::<UiGlobalTransform>(s.icon).unwrap() =
+                    Affine2::from_translation(Vec2::splat(-9.)).into();
+            });
+            open_screen(&mut pair, s, false);
+            pair.update();
+            pair.same("opening again");
+            assert_ne!(
+                pair.skipping
+                    .world()
+                    .get::<UiGlobalTransform>(s.icon)
+                    .unwrap()
+                    .translation,
+                Vec2::splat(-9.)
+            );
+        }
+
+        /// A tree every node of which another system lays out, as a markup
+        /// library's documents are: it sleeps and wakes with what its owner
+        /// wrote, and its texts are measured as any other's.
+        #[test]
+        fn a_tree_laid_out_elsewhere_sleeps_and_wakes_as_its_owner_left_it() {
+            let mut pair = Pair::new();
+            let s = pair.each(|world| {
+                let s = screen(world, 0.);
+                for entity in [s.root, s.panel, s.label, s.icon, s.cell] {
+                    world.entity_mut(entity).insert(ExternalLayout);
+                }
+                s
+            });
+            let place = |world: &mut World, size: f32| {
+                for (index, entity) in [s.root, s.panel, s.label, s.icon, s.cell]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut node = world.get_mut::<ComputedNode>(entity).unwrap();
+                    node.size = Vec2::splat(size + index as f32);
+                    node.inverse_scale_factor = 1.;
+                    *world.get_mut::<UiGlobalTransform>(entity).unwrap() =
+                        Affine2::from_translation(Vec2::splat(10. * index as f32)).into();
+                }
+            };
+            pair.each(|world| place(world, 100.));
+            pair.update();
+            pair.same("a first frame");
+            pair.each(|world| hide(world, s.root));
+            pair.update();
+            pair.update();
+            pair.update();
+            for entity in s.beneath_root() {
+                assert!(sleeps(pair.skipping.world(), entity));
+            }
+            let measured = written::<ContentSize>(pair.skipping.world(), s.label);
+            // Its owner lays it out again while it is closed, and a text of
+            // it is written.
+            pair.each(|world| place(world, 50.));
+            pair.each(|world| {
+                world.get_mut::<Text>(s.label).unwrap().0 = "written".into();
+            });
+            pair.update();
+            pair.update();
+            assert_eq!(
+                written::<ContentSize>(pair.skipping.world(), s.label),
+                measured
+            );
+            pair.each(|world| show(world, s.root));
+            pair.update();
+            pair.same("opening");
+            let world = pair.skipping.world();
+            assert_ne!(written::<ContentSize>(world, s.label), measured);
+            assert_eq!(
+                world.get::<ComputedNode>(s.cell).unwrap().size(),
+                Vec2::splat(54.)
+            );
+            assert!(!sleeps(world, s.cell));
+        }
+
+        /// The two propagated components: a target rescaled, or another
+        /// camera named, while a subtree sleeps reaches it the frame it
+        /// wakes, before its texts are measured.
+        #[test]
+        fn a_target_that_changed_in_its_sleep_reaches_a_node_when_it_wakes() {
+            let mut pair = Pair::new();
+            let s = closed_screen(&mut pair, false);
+            let was = |world: &World| {
+                (
+                    *world.get::<ComputedUiRenderTargetInfo>(s.label).unwrap(),
+                    *world.get::<ComputedUiTargetCamera>(s.label).unwrap(),
+                )
+            };
+            let before = was(pair.skipping.world());
+            let other = pair.each(|world| {
+                world.resource_mut::<UiScale>().0 = 2.;
+                let other = world.spawn((Camera2d, camera(1.5))).id();
+                world.entity_mut(s.root).insert(UiTargetCamera(other));
+                other
+            });
+            pair.update();
+            pair.update();
+            // The sleeper was left out of the propagation; its root was not.
+            assert_eq!(was(pair.skipping.world()), before);
+            assert_ne!(was(pair.reference.world()), before);
+            assert_eq!(
+                pair.skipping
+                    .world()
+                    .get::<ComputedUiTargetCamera>(s.root)
+                    .unwrap()
+                    .get(),
+                Some(other)
+            );
+            let unchanged = closed_screen(&mut pair, false);
+            let untouched = [
+                written::<ComputedUiRenderTargetInfo>(pair.skipping.world(), unchanged.label),
+                written::<ComputedUiTargetCamera>(pair.skipping.world(), unchanged.label),
+            ];
+            open_screen(&mut pair, s, false);
+            open_screen(&mut pair, unchanged, false);
+            pair.update();
+            pair.same("opening");
+            let world = pair.skipping.world();
+            assert_eq!(was(world).0.scale_factor(), 3.);
+            assert_eq!(was(world).1.get(), Some(other));
+            assert_eq!(
+                world.get::<TextLayoutInfo>(s.label).unwrap().scale_factor,
+                3.
+            );
+            // What held the right values is not written.
+            assert_eq!(
+                untouched,
+                [
+                    written::<ComputedUiRenderTargetInfo>(world, unchanged.label),
+                    written::<ComputedUiTargetCamera>(world, unchanged.label),
+                ]
+            );
+        }
+
+        /// Nodes that come and go beneath a closed node.
+        #[test]
+        fn a_node_spawned_into_moved_into_or_out_of_or_despawned_in_a_closed_subtree() {
+            for by_display in [false, true] {
+                let mut pair = Pair::new();
+                let closed = closed_screen(&mut pair, by_display);
+                let open = pair.each(|world| screen(world, 0.));
+                pair.update();
+
+                // Spawned into it: seen by every scan once, then asleep.
+                let spawned = pair.each(|world| {
+                    let span = world.spawn(TextSpan::new(" span")).id();
+                    let spawned = world.spawn(Text::new("spawned")).add_child(span).id();
+                    world.entity_mut(closed.cell).add_child(spawned);
+                    (spawned, span)
+                });
+                pair.update();
+                let world = pair.skipping.world();
+                assert!(!sleeps(world, spawned.0) && !sleeps(world, spawned.1));
+                pair.update();
+                let world = pair.skipping.world();
+                assert!(sleeps(world, spawned.0) && sleeps(world, spawned.1));
+                pair.same_displayed("spawning into it");
+
+                // Moved into it, with what is beneath it.
+                pair.each(|world| {
+                    world.entity_mut(closed.panel).add_child(open.panel);
+                });
+                pair.update();
+                assert!(!sleeps(pair.skipping.world(), open.label));
+                pair.same_displayed("moving into it");
+                pair.update();
+                for entity in open.beneath_root() {
+                    assert!(sleeps(pair.skipping.world(), entity), "{entity}");
+                }
+                pair.each(|world| {
+                    world.get_mut::<Text>(open.label).unwrap().0 = "moved".into();
+                });
+                pair.update();
+
+                // Moved out of it again: awake that frame, and caught up.
+                pair.each(|world| {
+                    world.entity_mut(open.root).add_child(open.panel);
+                });
+                pair.update();
+                for entity in open.beneath_root() {
+                    assert!(!sleeps(pair.skipping.world(), entity), "{entity}");
+                    assert!(woke(pair.skipping.world(), entity), "{entity}");
+                }
+                pair.same_displayed("moving out of it");
+                assert_eq!(
+                    state(pair.skipping.world(), open.label),
+                    state(pair.reference.world(), open.label)
+                );
+
+                // A sleeper moved within it wakes, and sleeps again.
+                pair.each(|world| {
+                    world.entity_mut(closed.panel).add_child(spawned.0);
+                });
+                pair.update();
+                assert!(woke(pair.skipping.world(), spawned.0));
+                assert!(!sleeps(pair.skipping.world(), spawned.0));
+                pair.update();
+                pair.update();
+                assert!(sleeps(pair.skipping.world(), spawned.0));
+                assert!(sleeps(pair.skipping.world(), spawned.1));
+
+                // Made a root: it is no longer beneath anything closed.
+                pair.each(|world| {
+                    world.entity_mut(closed.cell).remove::<ChildOf>();
+                });
+                pair.update();
+                assert!(woke(pair.skipping.world(), closed.cell));
+                pair.same_displayed("making it a root");
+                assert_eq!(
+                    state(pair.skipping.world(), closed.cell),
+                    state(pair.reference.world(), closed.cell)
+                );
+
+                // Despawned in its sleep.
+                pair.each(|world| world.entity_mut(spawned.0).despawn());
+                pair.update();
+                open_screen(&mut pair, closed, by_display);
+                pair.update();
+                pair.same("opening");
+            }
+        }
+
+        /// A node that woke by being moved out of a closed subtree, not by
+        /// the subtree opening, has its children synced to the layout as an
+        /// opened node's are: their order was changed while it slept.
+        #[test]
+        fn a_sleeper_moved_out_is_laid_out_with_its_children_as_they_now_are() {
+            let mut pair = Pair::new();
+            let s = pair.each(|world| screen(world, 0.));
+            let open = pair.each(|world| screen(world, 0.));
+            let inner = pair.each(|world| {
+                let inner = [10., 4.].map(|width| {
+                    world
+                        .spawn(Node {
+                            width: Val::Px(width),
+                            height: Val::Px(10.),
+                            ..default()
+                        })
+                        .id()
+                });
+                world.entity_mut(s.cell).add_children(&inner);
+                inner
+            });
+            pair.update();
+            pair.each(|world| hide(world, s.root));
+            pair.update();
+            pair.update();
+            assert!(sleeps(pair.skipping.world(), inner[0]));
+            let first = |world: &World| {
+                world
+                    .get::<UiGlobalTransform>(inner[0])
+                    .unwrap()
+                    .translation
+                    .x
+            };
+            let was = first(pair.skipping.world());
+            // The two children change places in their sleep.
+            pair.each(|world| world.get_mut::<Children>(s.cell).unwrap().swap(0, 1));
+            pair.update();
+            pair.update();
+            assert_eq!(first(pair.skipping.world()), was);
+            // Their parent is moved to an open screen.
+            pair.each(|world| {
+                world.entity_mut(open.panel).add_child(s.cell);
+            });
+            pair.update();
+            pair.same_displayed("moving their parent out");
+            assert_ne!(first(pair.skipping.world()), was);
+            open_screen(&mut pair, s, false);
+            pair.update();
+            pair.same("opening");
+        }
+
+        /// A sleeper moved within its closed subtree wakes for that frame
+        /// with what sleeps beneath it, even when the subtree is being put to
+        /// sleep in that very frame: the scans look at them before they are
+        /// marked again, or what was written in their first sleep would be
+        /// lost with it.
+        #[test]
+        fn a_sleeper_moved_as_its_neighbours_fall_asleep_is_looked_at_first() {
+            let mut pair = Pair::new();
+            let s = pair.each(|world| screen(world, 0.));
+            let inner = pair.each(|world| {
+                let inner = world.spawn(Text::new("inner")).id();
+                world.entity_mut(s.cell).add_child(inner);
+                inner
+            });
+            pair.update();
+            pair.each(|world| hide(world, s.root));
+            pair.update();
+            pair.update();
+            pair.update();
+            assert!(sleeps(pair.skipping.world(), inner));
+            // A node arrives: the closed subtree is walked, and what is not
+            // asleep in it is marked in the next frame.
+            pair.each(|world| {
+                let arrival = world.spawn(Node::default()).id();
+                world.entity_mut(s.panel).add_child(arrival);
+            });
+            pair.update();
+            let measured = written::<ContentSize>(pair.skipping.world(), inner);
+            // In that next frame a sleeper is moved, a text beneath which
+            // was written in its sleep.
+            pair.each(|world| {
+                world.get_mut::<Text>(inner).unwrap().0 = "written in its sleep".into();
+                world.entity_mut(s.root).add_child(s.cell);
+            });
+            pair.update();
+            let world = pair.skipping.world();
+            for entity in [s.cell, inner] {
+                assert!(woke(world, entity) && !sleeps(world, entity), "{entity}");
+            }
+            assert_ne!(written::<ContentSize>(world, inner), measured);
+            pair.update();
+            pair.update();
+            assert!(sleeps(pair.skipping.world(), inner));
+            open_screen(&mut pair, s, false);
+            pair.update();
+            pair.same("opening");
+        }
+
+        /// A closed node beneath a closed node.
+        #[test]
+        fn a_closed_node_beneath_one_that_opens_keeps_what_is_beneath_it_asleep() {
+            let mut pair = Pair::new();
+            let s = pair.each(|world| {
+                let s = screen(world, 0.);
+                let inner = world.spawn(Text::new("inner")).id();
+                world.entity_mut(s.cell).add_child(inner);
+                (s, inner)
+            });
+            let (s, inner) = s;
+            pair.update();
+            pair.each(|world| collapse(world, s.cell));
+            pair.update();
+            pair.update();
+            pair.each(|world| hide(world, s.root));
+            pair.update();
+            pair.update();
+            let world = pair.skipping.world();
+            assert!(sleeps(world, s.cell) && sleeps(world, inner));
+
+            open_screen(&mut pair, s, false);
+            pair.update();
+            pair.same_displayed("opening the outer one");
+            let world = pair.skipping.world();
+            assert!(!sleeps(world, s.cell) && woke(world, s.cell));
+            assert!(sleeps(world, inner) && !woke(world, inner));
+
+            // The inner one opened in its sleep: when the outer one opens,
+            // it is found open, and what is beneath it wakes too.
+            pair.each(|world| hide(world, s.root));
+            pair.update();
+            pair.update();
+            pair.each(|world| expand(world, s.cell));
+            pair.update();
+            assert!(sleeps(pair.skipping.world(), inner));
+            open_screen(&mut pair, s, false);
+            pair.update();
+            pair.same("opening both");
+            let world = pair.skipping.world();
+            assert!(world.get::<ClosedSubtree>(s.cell).is_none());
+            assert!(!sleeps(world, inner) && woke(world, inner));
+
+            // And one that closed in its sleep is found closed.
+            pair.each(|world| hide(world, s.root));
+            pair.update();
+            pair.update();
+            pair.each(|world| collapse(world, s.cell));
+            pair.update();
+            open_screen(&mut pair, s, false);
+            pair.update();
+            pair.same_displayed("opening the outer one, the inner closed in its sleep");
+            let world = pair.skipping.world();
+            assert!(world.get::<ClosedSubtree>(s.cell).is_some());
+            assert!(sleeps(world, inner));
+            assert_eq!(world.get::<ComputedNode>(inner).unwrap().size(), Vec2::ZERO);
+        }
+
+        /// Closed and opened with no frame between, and opened the frame
+        /// after it closed.
+        #[test]
+        fn a_subtree_closed_and_opened_at_once_never_sleeps() {
+            let mut pair = Pair::new();
+            let s = pair.each(|world| screen(world, 0.));
+            pair.update();
+            pair.each(|world| {
+                hide(world, s.root);
+                show(world, s.root);
+                collapse(world, s.panel);
+                expand(world, s.panel);
+            });
+            pair.update();
+            pair.same("closing and opening at once");
+            assert!(pair.skipping.world().get::<ClosedSubtree>(s.root).is_none());
+            pair.update();
+            assert!(!sleeps(pair.skipping.world(), s.label));
+
+            pair.each(|world| hide(world, s.root));
+            pair.update();
+            pair.each(|world| {
+                show(world, s.root);
+                world.get_mut::<Text>(s.label).unwrap().0 = "written".into();
+            });
+            pair.update();
+            pair.same("opening the frame after");
+            let world = pair.skipping.world();
+            assert!(!sleeps(world, s.label) && !woke(world, s.label));
+            pair.update();
+            assert!(!sleeps(pair.skipping.world(), s.label));
+
+            // Asleep, then opened and closed again at once: it sleeps on.
+            pair.each(|world| hide(world, s.root));
+            pair.update();
+            pair.update();
+            pair.each(|world| {
+                show(world, s.root);
+                hide(world, s.root);
+            });
+            pair.update();
+            let world = pair.skipping.world();
+            assert!(sleeps(world, s.label) && !woke(world, s.label));
+        }
+
+        /// `SkipClosedSubtrees(false)`: no mark anywhere, and turning it off
+        /// wakes what slept as opening does.
+        #[test]
+        fn nothing_sleeps_with_skipping_off() {
+            let mut pair = Pair::new();
+            let s = closed_screen(&mut pair, false);
+            let marks = |world: &mut World| {
+                world
+                    .query_filtered::<(), Or<(
+                        With<InClosedSubtree>,
+                        With<TextUnwatched>,
+                        With<ClosedSubtree>,
+                    )>>()
+                    .iter(world)
+                    .count()
+            };
+            assert_eq!(marks(pair.reference.world_mut()), 0);
+            assert_eq!(marks(pair.skipping.world_mut()), 6);
+            pair.each(|world| {
+                world.get_mut::<Text>(s.label).unwrap().0 = "written".into();
+                world.get_mut::<Node>(s.cell).unwrap().width = Val::Px(77.);
+            });
+            pair.update();
+            pair.skipping
+                .world_mut()
+                .resource_mut::<SkipClosedSubtrees>()
+                .0 = false;
+            pair.update();
+            assert_eq!(marks(pair.skipping.world_mut()), 0);
+            assert!(woke(pair.skipping.world(), s.label));
+            pair.same("turning it off");
+            pair.update();
+            pair.same("a frame with it off");
+
+            pair.skipping
+                .world_mut()
+                .resource_mut::<SkipClosedSubtrees>()
+                .0 = true;
+            pair.update();
+            pair.update();
+            assert_eq!(marks(pair.skipping.world_mut()), 6);
+            open_screen(&mut pair, s, false);
+            pair.update();
+            pair.same("opening");
+        }
+
+        /// The clips beneath a closed node are not kept while it is closed:
+        /// the frame it opens they are what its ancestors now make them.
+        #[test]
+        fn a_clip_lifted_in_its_sleep_is_gone_when_it_wakes() {
+            let mut pair = Pair::new();
+            let s = closed_screen(&mut pair, false);
+            pair.each(|world| {
+                world.get_mut::<Node>(s.panel).unwrap().overflow = Overflow::visible();
+            });
+            pair.update();
+            pair.update();
+            assert!(pair
+                .skipping
+                .world()
+                .get::<CalculatedClip>(s.cell)
+                .is_some());
+            assert!(pair
+                .reference
+                .world()
+                .get::<CalculatedClip>(s.cell)
+                .is_none());
+            open_screen(&mut pair, s, false);
+            pair.update();
+            pair.same("opening");
+            assert!(pair
+                .skipping
+                .world()
+                .get::<CalculatedClip>(s.cell)
+                .is_none());
+        }
+
+        /// A scan keeps a tick for each sleep, and a sleep begins every
+        /// frame something falls asleep: the sleeps that are over are
+        /// counted now and then and forgotten, and those that are not are
+        /// still known when they end.
+        #[test]
+        fn the_sleeps_that_are_over_are_forgotten_and_no_other() {
+            let mut pair = Pair::new();
+            let s = closed_screen(&mut pair, false);
+            let kept = pair
+                .skipping
+                .world()
+                .get::<InClosedSubtree>(s.label)
+                .unwrap()
+                .sleep();
+            let measured =
+                [s.label, s.span].map(|_| written::<ContentSize>(pair.skipping.world(), s.label));
+            // A node falls asleep in the closed screen every frame, and is
+            // despawned a few frames later: a thousand sleeps and more, all
+            // but the last few over.
+            let mut arrivals = Vec::new();
+            for frame in 0..1100 {
+                arrivals.push(pair.each(|world| {
+                    let arrival = world.spawn(Node::default()).id();
+                    world.entity_mut(s.panel).add_child(arrival);
+                    arrival
+                }));
+                if frame >= 4 {
+                    let gone = arrivals.remove(0);
+                    pair.each(|world| world.entity_mut(gone).despawn());
+                }
+                pair.update();
+            }
+            let sleeps = pair
+                .skipping
+                .world()
+                .resource::<ClosedSubtreeChanges>()
+                .sleeps()
+                .clone();
+            assert!(sleeps.begun >= 1100);
+            assert!(sleeps.counted_at >= 1024);
+            assert!(sleeps.live.contains(&kept));
+            assert!(sleeps.live.len() < 10, "{:?}", sleeps.live);
+            // The screen wakes from a sleep older than the count: what was
+            // not written in it is not measured again, so the scans still
+            // knew when they last looked at it.
+            let other = closed_screen(&mut pair, false);
+            pair.each(|world| {
+                world.get_mut::<Text>(other.label).unwrap().0 = "written".into();
+            });
+            pair.update();
+            open_screen(&mut pair, s, false);
+            pair.update();
+            pair.same_displayed("opening");
+            assert_eq!(
+                written::<ContentSize>(pair.skipping.world(), s.label),
+                measured[0]
+            );
+        }
+
+        /// A ghost node beneath a closed node sleeps, and so does what is
+        /// beneath it.
+        #[cfg(feature = "ghost_nodes")]
+        #[test]
+        fn what_is_beneath_a_ghost_node_in_a_closed_subtree_sleeps() {
+            let mut pair = Pair::new();
+            let s = pair.each(|world| screen(world, 0.));
+            let (ghost, text) = pair.each(|world| {
+                let text = world.spawn(Text::new("ghostly")).id();
+                let ghost = world
+                    .spawn(crate::experimental::GhostNode)
+                    .add_child(text)
+                    .id();
+                world.entity_mut(s.panel).add_child(ghost);
+                (ghost, text)
+            });
+            pair.update();
+            pair.each(|world| hide(world, s.root));
+            pair.update();
+            pair.update();
+            let world = pair.skipping.world();
+            assert!(sleeps(world, ghost) && sleeps(world, text));
+            pair.each(|world| {
+                world.get_mut::<Text>(text).unwrap().0 = "written in its sleep".into();
+            });
+            pair.update();
+            open_screen(&mut pair, s, false);
+            pair.update();
+            pair.same("opening");
+            let world = pair.skipping.world();
+            assert!(woke(world, ghost) && woke(world, text));
+        }
+
+        /// A node shown through a hidden root in its sleep opens the root:
+        /// the one scan that still reads what sleeps.
+        #[test]
+        fn a_sleeper_made_visible_opens_its_hidden_root() {
+            let mut pair = Pair::new();
+            let s = closed_screen(&mut pair, false);
+            pair.each(|world| {
+                world.entity_mut(s.label).insert(Visibility::Visible);
+            });
+            pair.update();
+            pair.same("showing a sleeper through");
+            let world = pair.skipping.world();
+            assert!(world.get::<ClosedSubtree>(s.root).is_none());
+            assert!(!sleeps(world, s.label) && woke(world, s.label));
+        }
+
+        /// `sync_bounds_and_transforms`: the bounds an accessible node has for
+        /// the accessibility tree.
+        #[test]
+        fn an_accessible_node_resized_in_its_sleep_has_its_bounds_when_it_wakes() {
+            let mut pair = Pair::new();
+            let s = pair.each(|world| screen(world, 0.));
+            let nodes = pair.each(|world| {
+                [(); 2].map(|()| {
+                    let node = world
+                        .spawn((
+                            Node::default(),
+                            ExternalLayout,
+                            AccessibilityNode::from(accesskit::Node::new(accesskit::Role::Label)),
+                        ))
+                        .id();
+                    world.entity_mut(s.panel).add_child(node);
+                    node
+                })
+            });
+            let bounds = |world: &World, node: Entity| {
+                world
+                    .get::<AccessibilityNode>(node)
+                    .unwrap()
+                    .bounds()
+                    .map(|bounds| bounds.width())
+            };
+            pair.each(|world| {
+                for node in nodes {
+                    world.get_mut::<ComputedNode>(node).unwrap().size = Vec2::splat(10.);
+                }
+            });
+            pair.update();
+            assert_eq!(bounds(pair.skipping.world(), nodes[0]), Some(10.));
+            pair.each(|world| hide(world, s.root));
+            pair.update();
+            pair.update();
+            pair.update();
+            assert!(sleeps(pair.skipping.world(), nodes[0]));
+            let untouched = written::<AccessibilityNode>(pair.skipping.world(), nodes[1]);
+            pair.each(|world| {
+                world.get_mut::<ComputedNode>(nodes[0]).unwrap().size = Vec2::splat(30.);
+            });
+            pair.update();
+            pair.update();
+            assert_eq!(bounds(pair.skipping.world(), nodes[0]), Some(10.));
+            assert_eq!(bounds(pair.reference.world(), nodes[0]), Some(30.));
+            open_screen(&mut pair, s, false);
+            pair.update();
+            pair.same("opening");
+            assert_eq!(bounds(pair.skipping.world(), nodes[0]), Some(30.));
+            assert_eq!(
+                written::<AccessibilityNode>(pair.skipping.world(), nodes[1]),
+                untouched
+            );
+        }
+
+        /// Everything at once: two apps, one skipping and one not, are given
+        /// the same long run of closings, openings, edits, moves, spawns and
+        /// despawns. What is displayed is the same in both after every
+        /// step, and everything is the same whenever all of it is open.
+        #[test]
+        fn a_long_run_of_edits_leaves_what_skipping_leaves_out_as_if_it_had_not() {
+            for first in [0x2545_f491_4f6c_dd1d_u64, 3] {
+                a_long_run(first, 300);
+            }
+        }
+
+        fn a_long_run(first: u64, steps: usize) {
+            let mut pair = Pair::new();
+            let screens: Vec<Screen> = (0..5)
+                .map(|index| pair.each(|world| screen(world, 30. * index as f32)))
+                .collect();
+            // Each world keeps its own two pictures alive.
+            #[derive(Resource)]
+            struct Pictures([Handle<Image>; 2]);
+            pair.each(|world| {
+                let pictures = Pictures([image(world, 8), image(world, 16)]);
+                world.insert_resource(pictures);
+            });
+            let other_camera = pair.each(|world| world.spawn((Camera2d, camera(2.))).id());
+            let mut spawned: Vec<Entity> = Vec::new();
+            pair.update();
+
+            // A fixed sequence: a small generator, so a failure names its step.
+            let mut seed = first;
+            let mut next = move |below: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % below as u64) as usize
+            };
+            for step in 0..steps {
+                let s = screens[next(screens.len())];
+                let kind = next(19);
+                let value = next(1000);
+                let to = screens[next(screens.len())];
+                let victim =
+                    (!spawned.is_empty()).then(|| spawned.swap_remove(next(spawned.len())));
+                let made = pair.each(|world| {
+                    match kind {
+                        0 | 1 => {
+                            let hidden =
+                                world.get::<Visibility>(s.root) == Some(&Visibility::Hidden);
+                            if hidden {
+                                show(world, s.root);
+                            } else {
+                                hide(world, s.root);
+                            }
+                        }
+                        2 | 3 => {
+                            let at = if kind == 2 { s.panel } else { s.cell };
+                            if world.get::<Node>(at).unwrap().display == Display::None {
+                                expand(world, at);
+                            } else {
+                                collapse(world, at);
+                            }
+                        }
+                        4 => {
+                            world.get_mut::<Text>(s.label).unwrap().0 = format!("text {value}");
+                        }
+                        5 => {
+                            world.get_mut::<TextSpan>(s.span).unwrap().0 = format!(" span {value}");
+                        }
+                        6 => {
+                            world.get_mut::<TextFont>(s.label).unwrap().font_size =
+                                FontSize::Px(10. + (value % 20) as f32);
+                        }
+                        7 => {
+                            let picture = world.resource::<Pictures>().0[value % 2].clone();
+                            world.get_mut::<ImageNode>(s.icon).unwrap().image = picture;
+                        }
+                        8 => {
+                            world.get_mut::<Node>(s.cell).unwrap().width =
+                                Val::Px(20. + (value % 50) as f32);
+                        }
+                        9 => {
+                            // A cell, and whatever was spawned into it, to
+                            // another screen's panel.
+                            world.entity_mut(to.panel).add_child(s.cell);
+                        }
+                        10 | 11 => {
+                            let span = world.spawn(TextSpan::new(" more")).id();
+                            let text = world.spawn(Text::new(format!("new {value}"))).id();
+                            world.entity_mut(text).add_child(span);
+                            let parent = if kind == 10 { s.panel } else { s.cell };
+                            world.entity_mut(parent).add_child(text);
+                            return Some(text);
+                        }
+                        12 => {
+                            if let Some(victim) = victim {
+                                world.entity_mut(victim).despawn();
+                            }
+                        }
+                        17 => {
+                            // A spawned text to another screen's panel.
+                            if let Some(victim) = victim {
+                                world.entity_mut(to.panel).add_child(victim);
+                            }
+                        }
+                        13 => {
+                            let visible =
+                                world.get::<Visibility>(s.label) == Some(&Visibility::Visible);
+                            world.entity_mut(s.label).insert(if visible {
+                                Visibility::Inherited
+                            } else {
+                                Visibility::Visible
+                            });
+                        }
+                        15 => {
+                            // A cell made a root, with whatever is in it.
+                            world.entity_mut(s.cell).remove::<ChildOf>();
+                        }
+                        16 => {
+                            world.entity_mut(s.panel).add_child(s.cell);
+                        }
+                        14 => {
+                            if world.get::<UiTargetCamera>(s.root).is_some() {
+                                world.entity_mut(s.root).remove::<UiTargetCamera>();
+                            } else {
+                                world
+                                    .entity_mut(s.root)
+                                    .insert(UiTargetCamera(other_camera));
+                            }
+                        }
+                        _ => {
+                            if value % 5 == 0 {
+                                world.resource_mut::<UiScale>().0 = 1. + (value % 3) as f32 * 0.5;
+                            }
+                        }
+                    }
+                    None
+                });
+                spawned.extend(made);
+                if kind != 12 {
+                    spawned.extend(victim);
+                }
+                pair.update();
+                pair.same_displayed(&format!("step {step} of {first} (kind {kind})"));
+
+                if step % 25 == 24 {
+                    // Everything open: nothing may be left of having slept.
+                    pair.each(|world| {
+                        for s in &screens {
+                            show(world, s.root);
+                            expand(world, s.panel);
+                            expand(world, s.cell);
+                        }
+                    });
+                    pair.update();
+                    pair.same(&format!("opening everything after step {step} of {first}"));
+                    let world = pair.skipping.world_mut();
+                    assert_eq!(
+                        world
+                            .query_filtered::<(), Or<(With<InClosedSubtree>, With<ClosedSubtree>)>>(
+                            )
+                            .iter(world)
+                            .count(),
+                        0
+                    );
+                }
+            }
         }
     }
 }

@@ -223,16 +223,21 @@ pub fn extract_shadows(
                 &ComputedUiTargetCamera,
                 &ComputedUiRenderTargetInfo,
             ),
-            Or<(
-                Changed<ComputedNode>,
-                Changed<ComputedStackIndex>,
-                Changed<UiGlobalTransform>,
-                Changed<InheritedVisibility>,
-                Changed<BoxShadow>,
-                Changed<CalculatedClip>,
-                Changed<ComputedUiTargetCamera>,
-                Changed<ComputedUiRenderTargetInfo>,
-            )>,
+            (
+                Or<(
+                    Changed<ComputedNode>,
+                    Changed<ComputedStackIndex>,
+                    Changed<UiGlobalTransform>,
+                    Changed<InheritedVisibility>,
+                    Changed<BoxShadow>,
+                    Changed<CalculatedClip>,
+                    Changed<ComputedUiTargetCamera>,
+                    Changed<ComputedUiRenderTargetInfo>,
+                )>,
+                // What sleeps beneath a closed node is not scanned: it is
+                // extracted afresh the frame it wakes.
+                Without<bevy_ui::InClosedSubtree>,
+            ),
         >,
     >,
     unfiltered_box_shadow_query: Extract<
@@ -258,6 +263,7 @@ pub fn extract_shadows(
         mut removed_calculated_clip_query,
         mut removed_computed_ui_target_camera_query,
         mut removed_computed_ui_render_target_info_query,
+        mut woken_query,
     ): (
         Extract<RemovedComponents<ComputedNode>>,
         Extract<RemovedComponents<ComputedStackIndex>>,
@@ -267,6 +273,7 @@ pub fn extract_shadows(
         Extract<RemovedComponents<CalculatedClip>>,
         Extract<RemovedComponents<ComputedUiTargetCamera>>,
         Extract<RemovedComponents<ComputedUiRenderTargetInfo>>,
+        Extract<RemovedComponents<bevy_ui::InClosedSubtree>>,
     ),
     mut nodes_processed_this_frame: Local<MainEntityHashSet>,
 ) {
@@ -278,6 +285,12 @@ pub fn extract_shadows(
         box_shadow_query.iter().chain(
             removed_calculated_clip_query
                 .read()
+                // A woken node the scan did not find changed.
+                .chain(
+                    woken_query
+                        .read()
+                        .filter(|&entity| !box_shadow_query.contains(entity)),
+                )
                 .filter_map(|entity| unfiltered_box_shadow_query.get(entity).ok()),
         )
     {

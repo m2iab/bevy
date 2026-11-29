@@ -3,7 +3,12 @@ use alloc::borrow::Cow;
 use bevy_asset::{Assets, Handle};
 use bevy_color::Color;
 use bevy_derive::{Deref, DerefMut};
-use bevy_ecs::{prelude::*, reflect::ReflectComponent};
+use bevy_ecs::{
+    change_detection::{Tick, CHECK_TICK_THRESHOLD, MAX_CHANGE_AGE},
+    prelude::*,
+    reflect::ReflectComponent,
+    system::SystemChangeTick,
+};
 use bevy_math::Vec2;
 use bevy_reflect::prelude::*;
 use bevy_utils::{default, once};
@@ -1556,9 +1561,183 @@ impl FontHinting {
     }
 }
 
+/// On a text entity (a root or a span) whose changes
+/// [`detect_text_needs_rerender`] does not look for.
+///
+/// Whoever puts it on answers for what changes meanwhile: it counts each time
+/// it puts marks on in [`TextRewatch::sleeps`] (a [`Sleeps`]), and when it takes a mark off
+/// it names the entity in [`TextRewatch::woken`] with the number of the sleep
+/// it was in. [`detect_text_needs_rerender`] then looks for everything that
+/// changed on it since its own last look. `bevy_ui` marks the text beneath
+/// its closed nodes, so that a text nothing can see costs no scan.
+#[derive(Component, Debug, Default, Clone, Copy, PartialEq, Eq, Reflect)]
+#[component(storage = "SparseSet")]
+#[reflect(Component, Default, Debug, Clone, PartialEq)]
+pub struct TextUnwatched;
+
+/// The sleeps of the entities marked [`TextUnwatched`], and those of them
+/// [`detect_text_needs_rerender`] looks at again on its next run.
+#[derive(Resource, Debug, Default)]
+pub struct TextRewatch {
+    /// The sleeps begun so far: one each time marks are put on.
+    pub sleeps: Sleeps,
+    /// Entities whose mark came off, each with the number of its sleep.
+    pub woken: Vec<(Entity, u32)>,
+}
+
+/// How many sleeps have begun, and which of the old ones are not over.
+///
+/// The marks put on at one time are one sleep, numbered from zero in
+/// [`begun`](Self::begun). A sleep is over when no entity is left in it;
+/// whoever counts the sleeps says now and then which are not, so that a
+/// [`SleepLooks`] forgets the others.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Sleeps {
+    /// How many sleeps have begun.
+    pub begun: u32,
+    /// Of the sleeps numbered below [`counted_at`](Self::counted_at), those
+    /// not over when they were last counted, in ascending order.
+    pub live: Vec<u32>,
+    /// What [`begun`](Self::begun) was when [`live`](Self::live) was last
+    /// counted.
+    pub counted_at: u32,
+}
+
+/// The time an entity was left out of a system's scans, to test a change
+/// tick against: what the scan's `Changed` and `Added` filters would have
+/// matched at some run meanwhile.
+#[derive(Debug, Clone, Copy)]
+pub struct Slept {
+    since: Tick,
+    now: Tick,
+    too_long: bool,
+}
+
+impl Slept {
+    /// From a system's last look at the entity to its running tick.
+    pub fn new(since: Tick, now: Tick) -> Self {
+        Self {
+            since,
+            now,
+            // A tick is never older than `MAX_CHANGE_AGE`: beyond it "changed
+            // since" has no answer, and is taken as yes.
+            too_long: now.get().wrapping_sub(since.get()) >= MAX_CHANGE_AGE,
+        }
+    }
+
+    /// A sleep nothing is known of: everything counts as changed in it.
+    pub fn unknown(now: Tick) -> Self {
+        Self {
+            since: now,
+            now,
+            too_long: true,
+        }
+    }
+
+    /// Whether `tick` (a component's `last_changed` or `added`) fell in it.
+    pub fn saw(&self, tick: Tick) -> bool {
+        self.too_long || tick.is_newer_than(self.since, self.now)
+    }
+
+    /// `Changed`, over the sleep.
+    pub fn changed(&self, component: &impl DetectChanges) -> bool {
+        self.saw(component.last_changed())
+    }
+
+    /// `Added`, over the sleep.
+    pub fn added(&self, component: &impl DetectChanges) -> bool {
+        self.saw(component.added())
+    }
+}
+
+/// One scanning system's record of its own last look at the entities of each
+/// sleep: a `Local` of the system.
+///
+/// A sleep begins between two runs of the system, and the system's last look
+/// at what fell asleep is the earlier of the two: [`look`](Self::look), called
+/// on every run, files that run's tick under each sleep begun since. No tick
+/// shared between systems would do: a component written after one system's
+/// run and before another's, in the frame before the sleep, was seen by the
+/// second and not by the first.
+#[derive(Debug, Default)]
+pub struct SleepLooks {
+    /// The tick of the last look at each sleep, in ascending order of sleep.
+    last: Vec<(u32, Tick)>,
+    /// How many sleeps have been filed.
+    filed: u32,
+    /// The count ([`Sleeps::counted_at`]) the sleeps that are over were last
+    /// forgotten at.
+    forgot_at: u32,
+    checked: Option<Tick>,
+}
+
+impl SleepLooks {
+    /// To call on every run of the system, with the sleeps begun so far.
+    pub fn look(&mut self, sleeps: &Sleeps, ticks: &SystemChangeTick) {
+        for sleep in self.filed..sleeps.begun {
+            self.last.push((sleep, ticks.last_run()));
+        }
+        self.filed = self.filed.max(sleeps.begun);
+        if self.forgot_at != sleeps.counted_at {
+            self.forgot_at = sleeps.counted_at;
+            self.last.retain(|(sleep, _)| {
+                *sleep >= sleeps.counted_at || sleeps.live.binary_search(sleep).is_ok()
+            });
+        }
+        // The world keeps the ticks it knows of from growing older than a
+        // tick may; these it does not know of.
+        let now = ticks.this_run();
+        if self
+            .checked
+            .is_none_or(|checked| now.get().wrapping_sub(checked.get()) >= CHECK_TICK_THRESHOLD)
+        {
+            self.checked = Some(now);
+            for (_, tick) in &mut self.last {
+                if now.get().wrapping_sub(tick.get()) > MAX_CHANGE_AGE {
+                    *tick = Tick::new(now.get().wrapping_sub(MAX_CHANGE_AGE));
+                }
+            }
+        }
+    }
+
+    /// The sleep numbered `sleep`, as this system saw it: from its last look
+    /// to `now`.
+    pub fn slept(&self, sleep: u32, now: Tick) -> Slept {
+        match self.last.binary_search_by_key(&sleep, |(sleep, _)| *sleep) {
+            Ok(index) => Slept::new(self.last[index].1, now),
+            Err(_) => Slept::unknown(now),
+        }
+    }
+
+    /// How many sleeps a last look is kept for.
+    pub fn len(&self) -> usize {
+        self.last.len()
+    }
+
+    /// Whether no last look is kept.
+    pub fn is_empty(&self) -> bool {
+        self.last.is_empty()
+    }
+}
+
+/// What [`detect_text_needs_rerender`] tests on an entity it was kept from.
+type RewatchedText = (
+    Option<Ref<'static, TextFont>>,
+    Option<Ref<'static, TextLayout>>,
+    Option<Ref<'static, LineHeight>>,
+    Option<Ref<'static, LetterSpacing>>,
+    Option<Ref<'static, Children>>,
+    Option<Ref<'static, TextSpan>>,
+    Option<Ref<'static, InlineBox>>,
+    Option<Ref<'static, ChildOf>>,
+);
+
 /// System that detects changes to text blocks and sets `ComputedTextBlock::should_rerender`.
 ///
 /// Does not check root text components (e.g. `Text`/`Text2d`) for changes. Their systems must handle change detection.
+///
+/// Entities marked [`TextUnwatched`] are left out; those named in
+/// [`TextRewatch`] are tested for what changed since the tick named with them.
 pub fn detect_text_needs_rerender(
     changed_roots: Query<
         Entity,
@@ -1572,6 +1751,7 @@ pub fn detect_text_needs_rerender(
             )>,
             With<TextFont>,
             With<TextLayout>,
+            Without<TextUnwatched>,
         ),
     >,
     changed_spans: Query<
@@ -1588,26 +1768,26 @@ pub fn detect_text_needs_rerender(
                 Added<TextLayout>,
             )>,
             Or<((With<TextSpan>, With<TextFont>), With<InlineBox>)>,
+            Without<TextUnwatched>,
         ),
     >,
-    mut computed: Query<(
-        Option<&ChildOf>,
-        Option<&mut ComputedTextBlock>,
-        Has<TextSpan>,
-    )>,
+    mut computed: ComputedBlocks,
+    rewatch: Option<ResMut<TextRewatch>>,
+    rewatched: Query<RewatchedText>,
+    mut looks: Local<SleepLooks>,
+    ticks: SystemChangeTick,
 ) {
+    if let Some(rewatch) = &rewatch {
+        looks.look(&rewatch.sleeps, &ticks);
+    }
+
     // Root entity:
     // - Root component changed.
     // - TextFont on root changed.
     // - TextLayout changed.
     // - Root children changed (can include additions and removals).
     for root in changed_roots.iter() {
-        let Ok((_, Some(mut computed), _)) = computed.get_mut(root) else {
-            once!(warn!("found entity {} with a root text component but no ComputedTextBlock; this warning only \
-                prints once", root));
-            continue;
-        };
-        computed.needs_rerender = true;
+        root_needs_rerender(root, &mut computed);
     }
 
     // Span entity:
@@ -1615,52 +1795,121 @@ pub fn detect_text_needs_rerender(
     // - Span TextFont changed.
     // - Span children changed (can include additions and removals).
     for (entity, maybe_span_child_of, has_text_block) in changed_spans.iter() {
-        if has_text_block {
-            once!(warn!("found entity {} with a TextSpan or InlineBox that has a TextLayout, which should only be on root \
-                text entities; this warning only prints once",
-                entity));
-        }
+        span_needs_rerender(entity, maybe_span_child_of, has_text_block, &mut computed);
+    }
 
-        let Some(span_child_of) = maybe_span_child_of else {
-            once!(warn!(
-                "found entity {} with a TextSpan or InlineBox that has no parent; it should have an ancestor \
-                with a root text component; this warning only prints once",
-                entity
-            ));
+    // What the two scans above would have found on an entity they were kept
+    // from, at any time since the last run that looked at it.
+    let Some(mut rewatch) = rewatch else {
+        return;
+    };
+    if rewatch.woken.is_empty() {
+        return;
+    }
+    for (entity, sleep) in rewatch.woken.drain(..) {
+        let Ok((font, layout, line_height, letter_spacing, children, span, inline_box, child_of)) =
+            rewatched.get(entity)
+        else {
             continue;
         };
-        let mut parent: Entity = span_child_of.parent();
-
-        // Search for the nearest ancestor with ComputedTextBlock.
-        // Note: We assume the perf cost from duplicate visits in the case that multiple spans in a block are visited
-        // is outweighed by the expense of tracking visited spans.
-        loop {
-            let Ok((maybe_child_of, maybe_computed, has_span)) = computed.get_mut(parent) else {
-                once!(warn!("found entity {} with a TextSpan or InlineBox that is part of a broken hierarchy with a ChildOf \
-                    component that points at non-existent entity {}; this warning only prints once",
-                    entity, parent));
-                break;
-            };
-            if let Some(mut computed) = maybe_computed {
-                computed.needs_rerender = true;
-                break;
-            }
-            if !has_span {
-                once!(warn!("found entity {} with a TextSpan or InlineBox that has an ancestor ({}) that does not have a text \
-                span component or a ComputedTextBlock component; this warning only prints once",
-                    entity, parent));
-                break;
-            }
-            let Some(next_child_of) = maybe_child_of else {
-                once!(warn!(
-                    "found entity {} with a TextSpan or InlineBox that has no ancestor with the root text \
-                    component; this warning only prints once",
-                    entity
-                ));
-                break;
-            };
-            parent = next_child_of.parent();
+        let slept = looks.slept(sleep, ticks.this_run());
+        fn changed<T: Component>(component: &Option<Ref<T>>, slept: Slept) -> bool {
+            component
+                .as_ref()
+                .is_some_and(|component| slept.changed(component))
         }
+        let shared = changed(&font, slept)
+            || changed(&line_height, slept)
+            || changed(&letter_spacing, slept)
+            || changed(&children, slept);
+        if font.is_some() && layout.is_some() && (shared || changed(&layout, slept)) {
+            root_needs_rerender(entity, &mut computed);
+        }
+        if ((span.is_some() && font.is_some()) || inline_box.is_some())
+            && (shared
+                || changed(&span, slept)
+                || changed(&inline_box, slept)
+                || changed(&child_of, slept)
+                || layout.as_ref().is_some_and(|layout| slept.added(layout)))
+        {
+            span_needs_rerender(entity, child_of.as_deref(), layout.is_some(), &mut computed);
+        }
+    }
+}
+
+type ComputedBlocks<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Option<&'static ChildOf>,
+        Option<&'static mut ComputedTextBlock>,
+        Has<TextSpan>,
+    ),
+>;
+
+/// A text root something of which changed: its block is rendered again.
+fn root_needs_rerender(root: Entity, computed: &mut ComputedBlocks) {
+    let Ok((_, Some(mut computed), _)) = computed.get_mut(root) else {
+        once!(warn!("found entity {} with a root text component but no ComputedTextBlock; this warning only \
+            prints once", root));
+        return;
+    };
+    computed.needs_rerender = true;
+}
+
+/// A span something of which changed: the block it is part of is rendered
+/// again.
+fn span_needs_rerender(
+    entity: Entity,
+    maybe_span_child_of: Option<&ChildOf>,
+    has_text_block: bool,
+    computed: &mut ComputedBlocks,
+) {
+    if has_text_block {
+        once!(warn!("found entity {} with a TextSpan or InlineBox that has a TextLayout, which should only be on root \
+            text entities; this warning only prints once",
+            entity));
+    }
+
+    let Some(span_child_of) = maybe_span_child_of else {
+        once!(warn!(
+            "found entity {} with a TextSpan or InlineBox that has no parent; it should have an ancestor \
+            with a root text component; this warning only prints once",
+            entity
+        ));
+        return;
+    };
+    let mut parent: Entity = span_child_of.parent();
+
+    // Search for the nearest ancestor with ComputedTextBlock.
+    // Note: We assume the perf cost from duplicate visits in the case that multiple spans in a block are visited
+    // is outweighed by the expense of tracking visited spans.
+    loop {
+        let Ok((maybe_child_of, maybe_computed, has_span)) = computed.get_mut(parent) else {
+            once!(warn!("found entity {} with a TextSpan or InlineBox that is part of a broken hierarchy with a ChildOf \
+                component that points at non-existent entity {}; this warning only prints once",
+                entity, parent));
+            break;
+        };
+        if let Some(mut computed) = maybe_computed {
+            computed.needs_rerender = true;
+            break;
+        }
+        if !has_span {
+            once!(warn!("found entity {} with a TextSpan or InlineBox that has an ancestor ({}) that does not have a text \
+            span component or a ComputedTextBlock component; this warning only prints once",
+                entity, parent));
+            break;
+        }
+        let Some(next_child_of) = maybe_child_of else {
+            once!(warn!(
+                "found entity {} with a TextSpan or InlineBox that has no ancestor with the root text \
+                component; this warning only prints once",
+                entity
+            ));
+            break;
+        };
+        parent = next_child_of.parent();
     }
 }
 
@@ -1671,6 +1920,62 @@ mod tests {
     use crate::Font;
 
     use super::*;
+
+    /// A scan keeps the tick of its last look for each sleep begun since its
+    /// last run, and forgets the sleeps that are counted as over.
+    #[test]
+    fn a_last_look_is_kept_for_each_sleep_that_is_not_over() {
+        #[derive(Resource, Default)]
+        struct Counted(Sleeps);
+        /// How many looks the scan keeps, and for each sleep whether a tick
+        /// from before everything falls in it: it does not, if the scan
+        /// knows when it last looked.
+        #[derive(Resource, Default)]
+        struct Kept(usize, Vec<bool>);
+        #[derive(Resource)]
+        struct Before(Tick);
+
+        fn scan(
+            mut looks: Local<SleepLooks>,
+            ticks: SystemChangeTick,
+            counted: Res<Counted>,
+            before: Res<Before>,
+            mut kept: ResMut<Kept>,
+        ) {
+            looks.look(&counted.0, &ticks);
+            kept.0 = looks.len();
+            kept.1 = (0..counted.0.begun)
+                .map(|sleep| !looks.slept(sleep, ticks.this_run()).saw(before.0))
+                .collect();
+        }
+
+        let mut world = World::new();
+        world.init_resource::<Counted>();
+        world.init_resource::<Kept>();
+        let before = world.change_tick();
+        world.insert_resource(Before(before));
+        let scan = world.register_system(scan);
+        world.run_system(scan).unwrap();
+        assert_eq!(world.resource::<Kept>().0, 0);
+
+        // Three sleeps begin, two before one run of the scan and one after.
+        world.resource_mut::<Counted>().0.begun = 2;
+        world.run_system(scan).unwrap();
+        world.resource_mut::<Counted>().0.begun = 3;
+        world.run_system(scan).unwrap();
+        assert_eq!(world.resource::<Kept>().0, 3);
+        assert_eq!(world.resource::<Kept>().1, [true, true, true]);
+
+        // Counted: only the second is not over. The others are forgotten,
+        // and one begun after the count is kept.
+        let mut counted = world.resource_mut::<Counted>();
+        counted.0.live = vec![1];
+        counted.0.counted_at = 3;
+        counted.0.begun = 4;
+        world.run_system(scan).unwrap();
+        assert_eq!(world.resource::<Kept>().0, 2);
+        assert_eq!(world.resource::<Kept>().1, [false, true, false, true]);
+    }
 
     #[test]
     fn flattening_single_font_source_returns_source() {

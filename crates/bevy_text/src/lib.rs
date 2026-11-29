@@ -125,6 +125,7 @@ impl Plugin for TextPlugin {
             .init_resource::<LayoutCx>()
             .init_resource::<ScaleCx>()
             .init_resource::<TextIterScratch>()
+            .init_resource::<TextRewatch>()
             .init_resource::<RemSize>()
             .add_systems(
                 PostUpdate,

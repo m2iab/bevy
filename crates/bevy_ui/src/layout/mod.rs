@@ -1,21 +1,21 @@
 #[cfg(feature = "ghost_nodes")]
 use crate::experimental::GhostNode;
 use crate::{
-    closed::{ClosedSubtree, ClosedSubtreeChanges},
+    closed::{ClosedSubtree, ClosedSubtreeChanges, InClosedSubtree, SleepLooks, Slept},
     experimental::{UiChildren, UiRootNodes},
     ui_transform::{UiGlobalTransform, UiTransform},
     ComputedNode, ComputedUiRenderTargetInfo, ContentSize, Display, FixedNode, IgnoreScroll,
     LayoutConfig, Node, Outline, OverflowAxis, ScrollPosition,
 };
 use bevy_ecs::{
-    change_detection::{DetectChanges, DetectChangesMut},
+    change_detection::{DetectChanges, DetectChangesMut, Mut},
     component::Component,
     entity::{Entity, EntityHashSet},
     hierarchy::{ChildOf, Children},
     lifecycle::RemovedComponents,
     query::{Added, Has, With, Without},
     reflect::ReflectComponent,
-    system::{Query, Res, ResMut},
+    system::{Local, Query, Res, ResMut, SystemChangeTick, SystemParam},
     world::Ref,
 };
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
@@ -109,10 +109,16 @@ pub struct ExternalLayout;
 pub fn sync_font_size_to_em_size(
     mut em_size_query: Query<
         (&mut EmSize, Ref<TextFont>, Ref<ComputedUiRenderTargetInfo>),
-        With<Node>,
+        (With<Node>, Without<InClosedSubtree>),
     >,
     rem_size: Res<RemSize>,
+    closed_changes: Option<Res<ClosedSubtreeChanges>>,
+    mut looks: Local<SleepLooks>,
+    ticks: SystemChangeTick,
 ) {
+    if let Some(closed_changes) = &closed_changes {
+        looks.look(closed_changes.sleeps(), &ticks);
+    }
     // `Val::Rem` resolves from rem size so need to recalc when this changes
     let rem_size_changed = rem_size.is_changed();
 
@@ -126,6 +132,53 @@ pub fn sync_font_size_to_em_size(
             ));
         }
     }
+
+    // What sleeps beneath a closed node (closed.rs) is left out above. What
+    // woke this frame is tested for the same changes, over its sleep.
+    let Some(closed_changes) = closed_changes else {
+        return;
+    };
+    for (entity, sleep) in closed_changes.woken() {
+        let Ok((mut em_size, text_font, computed_ui_render_target_info)) =
+            em_size_query.get_mut(entity)
+        else {
+            continue;
+        };
+        let slept = looks.slept(sleep, ticks.this_run());
+        if slept.changed(&text_font)
+            || slept.changed(&computed_ui_render_target_info)
+            || slept.changed(&rem_size)
+        {
+            em_size.set_if_neq(EmSize::from_font_size(
+                text_font.font_size,
+                computed_ui_render_target_info.logical_size(),
+                *rem_size,
+            ));
+        }
+    }
+}
+
+/// What [`ui_layout_system`] syncs to the layout tree.
+type SyncedNode = (
+    Entity,
+    Ref<'static, Node>,
+    Ref<'static, EmSize>,
+    &'static mut ContentSize,
+    Ref<'static, ComputedUiRenderTargetInfo>,
+);
+
+/// What [`ui_layout_system`] reads of closed subtrees (closed.rs), and the
+/// scans it leaves what sleeps beneath them out of.
+#[derive(SystemParam)]
+pub struct LayoutSleep<'w, 's> {
+    closed: Query<'w, 's, (), With<ClosedSubtree>>,
+    changes: Option<Res<'w, ClosedSubtreeChanges>>,
+    /// The nodes that sleep: the scan of the others leaves them out.
+    asleep_nodes: Query<'w, 's, SyncedNode, (Without<ExternalLayout>, With<InClosedSubtree>)>,
+    added_external: Query<'w, 's, Entity, (Added<ExternalLayout>, Without<InClosedSubtree>)>,
+    /// This system's last look at each sleep.
+    looks: Local<'s, SleepLooks>,
+    ticks: SystemChangeTick,
 }
 
 /// Updates the UI's layout tree, computes the new layout geometry and then updates the sizes and transforms of all the UI nodes.
@@ -134,16 +187,7 @@ pub fn ui_layout_system(
     ui_root_node_query: UiRootNodes,
     fixed_nodes_query: Query<Entity, (With<FixedNode>, With<ChildOf>)>,
     ui_children: UiChildren,
-    mut node_query: Query<
-        (
-            Entity,
-            Ref<Node>,
-            Ref<EmSize>,
-            &mut ContentSize,
-            Ref<ComputedUiRenderTargetInfo>,
-        ),
-        Without<ExternalLayout>,
-    >,
+    mut node_query: Query<SyncedNode, (Without<ExternalLayout>, Without<InClosedSubtree>)>,
     added_node_query: Query<(), Added<Node>>,
     added_fixed_node_query: Query<Entity, Added<FixedNode>>,
     mut node_update_query: Query<
@@ -163,11 +207,9 @@ pub fn ui_layout_system(
     >,
     mut buffer_query: Query<&mut ComputedTextBlock>,
     mut font_system: ResMut<FontCx>,
-    closed_query: Query<(), With<ClosedSubtree>>,
-    closed_changes: Option<Res<ClosedSubtreeChanges>>,
-    (external_query, added_external_query, mut removed_external): (
+    mut sleep: LayoutSleep,
+    (external_query, mut removed_external): (
         Query<(), With<ExternalLayout>>,
-        Query<Entity, Added<ExternalLayout>>,
         RemovedComponents<ExternalLayout>,
     ),
     (mut removed_children, mut removed_nodes, mut removed_fixed_nodes): (
@@ -189,34 +231,98 @@ pub fn ui_layout_system(
     // A node laid out elsewhere (`ExternalLayout`) has no place in the layout
     // tree: one marked since the last run leaves it, and its parent's layout
     // with it.
-    ui_surface.remove_entities(added_external_query.iter());
+    ui_surface.remove_entities(sleep.added_external.iter());
     // One whose mark was removed is laid out here again, as if it were new.
     let returned = removed_external.read().collect::<EntityHashSet>();
 
-    // Sync Node and ContentSize to Taffy for all nodes
-    node_query.iter_mut().for_each(
-        |(entity, node, em_size, mut content_size, computed_target)| {
-            if computed_target.is_changed()
-                || node.is_changed()
-                || content_size.is_changed()
-                || rem_size_changed
-                || em_size.is_changed()
-                || (!returned.is_empty() && returned.contains(&entity))
-            {
-                let layout_context = LayoutContext::new(
-                    computed_target.scale_factor,
-                    computed_target.physical_size.as_vec2(),
-                    *em_size,
-                    *rem_size,
-                );
-                if content_size.is_changed() && content_size.measure.is_none() {
-                    ui_surface.try_remove_node_context(entity);
-                }
-                let measure = content_size.bypass_change_detection().measure.take();
-                ui_surface.upsert_node(&layout_context, entity, &node, measure);
+    if let Some(changes) = &sleep.changes {
+        sleep.looks.look(changes.sleeps(), &sleep.ticks);
+    }
+    let closed_changes = sleep.changes.as_deref();
+    let this_run = sleep.ticks.this_run();
+    let looks = &*sleep.looks;
+    // What sleeps beneath a closed node (closed.rs) is left out of the scans
+    // of this system. A node marked `ExternalLayout` in its sleep is still in
+    // the layout tree when it wakes: it leaves it now.
+    if let Some(changes) = closed_changes {
+        for (entity, _) in changes.woken() {
+            if ui_surface.entity_to_taffy.contains_key(&entity) && external_query.contains(entity) {
+                ui_surface.remove_entities([entity]);
             }
-        },
-    );
+        }
+    }
+
+    // Sync Node and ContentSize to Taffy for all nodes with a change: one
+    // since the last run, or for a node that woke this frame, one in its
+    // sleep.
+    let mut sync = |(entity, node, em_size, mut content_size, computed_target): (
+        Entity,
+        Ref<Node>,
+        Ref<EmSize>,
+        Mut<ContentSize>,
+        Ref<ComputedUiRenderTargetInfo>,
+    ),
+                    slept: Option<Slept>| {
+        let content_size_changed = match slept {
+            Some(slept) => slept.changed(&content_size),
+            None => content_size.is_changed(),
+        };
+        let changed = match slept {
+            Some(slept) => {
+                slept.changed(&computed_target)
+                    || slept.changed(&node)
+                    || slept.changed(&rem_size)
+                    || slept.changed(&em_size)
+            }
+            None => {
+                computed_target.is_changed()
+                    || node.is_changed()
+                    || rem_size_changed
+                    || em_size.is_changed()
+            }
+        };
+        if changed || content_size_changed || (!returned.is_empty() && returned.contains(&entity)) {
+            let layout_context = LayoutContext::new(
+                computed_target.scale_factor,
+                computed_target.physical_size.as_vec2(),
+                *em_size,
+                *rem_size,
+            );
+            if content_size_changed && content_size.measure.is_none() {
+                ui_surface.try_remove_node_context(entity);
+            }
+            let measure = content_size.bypass_change_detection().measure.take();
+            ui_surface.upsert_node(&layout_context, entity, &node, measure);
+        }
+    };
+    let woken = closed_changes.filter(|changes| !changes.none_woke());
+    for item in &mut node_query {
+        // Tested here too, so that a node with nothing to sync costs a test
+        // and no call. A woken node is taken once, below.
+        let (entity, node, em_size, content_size, computed_target) = &item;
+        if (computed_target.is_changed()
+            || node.is_changed()
+            || content_size.is_changed()
+            || rem_size_changed
+            || em_size.is_changed()
+            || (!returned.is_empty() && returned.contains(entity)))
+            && woken.is_none_or(|woken| woken.woke(*entity).is_none())
+        {
+            sync(item, None);
+        }
+    }
+    // A node whose `ExternalLayout` came off in its sleep is synced where
+    // it is, as the scan would have.
+    for &entity in &returned {
+        if let Ok(item) = sleep.asleep_nodes.get_mut(entity) {
+            sync(item, None);
+        }
+    }
+    for (entity, slept) in woken.into_iter().flat_map(ClosedSubtreeChanges::woken) {
+        if let Ok(item) = node_query.get_mut(entity) {
+            sync(item, Some(looks.slept(slept, this_run)));
+        }
+    }
 
     // update and remove children
     #[cfg(not(feature = "ghost_nodes"))]
@@ -251,9 +357,9 @@ pub fn ui_layout_system(
 
     // clean up removed nodes after syncing children to avoid potential panic (invalid SlotMap key used)
     ui_surface.remove_entities(
-        removed_nodes
-            .read()
-            .filter(|entity| !node_query.contains(*entity)),
+        removed_nodes.read().filter(|entity| {
+            !node_query.contains(*entity) && !sleep.asleep_nodes.contains(*entity)
+        }),
     );
 
     let fixed_node_changes = added_fixed_node_query
@@ -262,10 +368,9 @@ pub fn ui_layout_system(
         .collect::<EntityHashSet>();
 
     // A closed subtree (closed.rs) is skipped once it has been walked closed.
-    let closed_changes = closed_changes.as_deref();
     let skips_below = |entity: Entity| {
         closed_changes
-            .is_some_and(|changes| changes.skips_below(entity, closed_query.contains(entity)))
+            .is_some_and(|changes| changes.skips_below(entity, sleep.closed.contains(entity)))
     };
 
     for ui_root_entity in ui_root_node_query.iter().chain(fixed_nodes_query.iter()) {
@@ -293,9 +398,11 @@ pub fn ui_layout_system(
             entity: Entity,
         ) {
             // Children that changed while a subtree was closed were not
-            // synced: an opened subtree syncs every node's children.
+            // synced: an opened subtree syncs every node's children, and so
+            // does a node that woke by being moved out of a closed one.
             let reopened = reopened || closed_changes.is_some_and(|changes| changes.opened(entity));
             let children_changed = reopened
+                || closed_changes.is_some_and(|changes| changes.woke(entity).is_some())
                 || ui_children.is_changed(entity)
                 || ui_children.iter_ui_children(entity).any(|child| {
                     added_node_query.contains(child)

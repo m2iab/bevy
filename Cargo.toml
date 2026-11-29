@@ -3541,6 +3541,17 @@ category = "Stress Tests"
 wasm = true
 
 [[example]]
+name = "many_closed_ui"
+path = "examples/stress_tests/many_closed_ui.rs"
+doc-scrape-examples = true
+
+[package.metadata.example.many_closed_ui]
+name = "Many Closed UI"
+description = "A UI of many root trees, most of them closed, with one screen opened and closed on a switch; runs without a window and prints frame and system times"
+category = "Stress Tests"
+wasm = false
+
+[[example]]
 name = "many_gradients"
 path = "examples/stress_tests/many_gradients.rs"
 doc-scrape-examples = true

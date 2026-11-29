@@ -1,10 +1,11 @@
 use crate::{
+    closed::{ClosedSubtreeChanges, InClosedSubtree, SleepLooks, Slept},
     ComputedUiRenderTargetInfo, ContentSize, Measure, MeasureArgs, Node, NodeMeasure, ResolvedAxis,
     VisualBox,
 };
 use bevy_asset::{AsAssetId, AssetId, Assets, Handle};
 use bevy_color::Color;
-use bevy_ecs::prelude::*;
+use bevy_ecs::{prelude::*, system::SystemChangeTick};
 use bevy_image::{prelude::*, TRANSPARENT_IMAGE_HANDLE};
 use bevy_math::{Rect, UVec2, Vec2};
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
@@ -366,7 +367,11 @@ impl Measure for ImageMeasure {
     }
 }
 
-type UpdateImageFilter = (With<Node>, Without<crate::prelude::Text>);
+type UpdateImageFilter = (
+    With<Node>,
+    Without<crate::prelude::Text>,
+    Without<InClosedSubtree>,
+);
 
 /// Updates content size of the node based on the image provided
 pub fn update_image_content_size_system(
@@ -374,6 +379,7 @@ pub fn update_image_content_size_system(
     atlases: Res<Assets<TextureAtlasLayout>>,
     mut query: Query<
         (
+            Entity,
             &mut ContentSize,
             Ref<ImageNode>,
             &mut ImageNodeSize,
@@ -381,40 +387,79 @@ pub fn update_image_content_size_system(
         ),
         UpdateImageFilter,
     >,
+    closed_changes: Option<Res<ClosedSubtreeChanges>>,
+    mut looks: Local<SleepLooks>,
+    ticks: SystemChangeTick,
 ) {
-    for (mut content_size, image, mut image_size, computed_target) in &mut query {
-        if !matches!(image.image_mode, NodeImageMode::Auto)
-            || image.image.id() == TRANSPARENT_IMAGE_HANDLE.id()
-        {
-            if image.is_changed() {
-                // Remove any existing measure.
-                content_size.clear();
-            }
-            continue;
-        }
+    if let Some(closed_changes) = &closed_changes {
+        looks.look(closed_changes.sleeps(), &ticks);
+    }
+    // What sleeps beneath a closed node (closed.rs) is left out of the
+    // query. An image that woke this frame is tested for the same changes,
+    // over its sleep.
+    let woken = closed_changes
+        .as_deref()
+        .filter(|changes| !changes.none_woke());
 
-        if let Some(size) =
-            image
-                .rect
-                .map(|rect| rect.size().as_uvec2())
-                .or_else(|| match &image.texture_atlas {
+    let update =
+        |(_, mut content_size, image, mut image_size, computed_target): (
+            Entity,
+            Mut<ContentSize>,
+            Ref<ImageNode>,
+            Mut<ImageNodeSize>,
+            Ref<ComputedUiRenderTargetInfo>,
+        ),
+         slept: Option<Slept>| {
+            let (image_changed, target_changed, content_size_added) = match slept {
+                Some(slept) => (
+                    slept.changed(&image),
+                    slept.changed(&computed_target),
+                    slept.added(&content_size),
+                ),
+                None => (
+                    image.is_changed(),
+                    computed_target.is_changed(),
+                    content_size.is_added(),
+                ),
+            };
+            if !matches!(image.image_mode, NodeImageMode::Auto)
+                || image.image.id() == TRANSPARENT_IMAGE_HANDLE.id()
+            {
+                if image_changed {
+                    // Remove any existing measure.
+                    content_size.clear();
+                }
+                return;
+            }
+
+            if let Some(size) = image.rect.map(|rect| rect.size().as_uvec2()).or_else(|| {
+                match &image.texture_atlas {
                     Some(atlas) => atlas.texture_rect(&atlases).map(|t| t.size()),
                     None => textures.get(&image.image).map(Image::size),
-                })
-        {
-            // Update only if size or scale factor has changed to avoid needless layout calculations
-            if size != image_size.size
-                || computed_target.is_changed()
-                || content_size.is_added()
-                || image.is_changed()
-            {
-                image_size.size = size;
-                content_size.set(NodeMeasure::Image(ImageMeasure {
-                    // multiply the image size by the scale factor to get the physical size
-                    size: size.as_vec2() * computed_target.scale_factor(),
-                    visual_box: image.visual_box,
-                }));
+                }
+            }) {
+                // Update only if size or scale factor has changed to avoid needless layout calculations
+                if size != image_size.size || target_changed || content_size_added || image_changed
+                {
+                    image_size.size = size;
+                    content_size.set(NodeMeasure::Image(ImageMeasure {
+                        // multiply the image size by the scale factor to get the physical size
+                        size: size.as_vec2() * computed_target.scale_factor(),
+                        visual_box: image.visual_box,
+                    }));
+                }
             }
+        };
+
+    for item in &mut query {
+        // A woken image is taken once, below.
+        if woken.is_none_or(|woken| woken.woke(item.0).is_none()) {
+            update(item, None);
+        }
+    }
+    for (entity, sleep) in woken.into_iter().flat_map(ClosedSubtreeChanges::woken) {
+        if let Ok(item) = query.get_mut(entity) {
+            update(item, Some(looks.slept(sleep, ticks.this_run())));
         }
     }
 }

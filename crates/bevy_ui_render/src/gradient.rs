@@ -356,17 +356,22 @@ pub fn extract_gradients(
                 Option<&CalculatedClip>,
                 AnyOf<(&BackgroundGradient, &BorderGradient)>,
             ),
-            Or<(
-                Changed<ComputedNode>,
-                Changed<ComputedStackIndex>,
-                Changed<ComputedUiTargetCamera>,
-                Changed<ComputedUiRenderTargetInfo>,
-                Changed<UiGlobalTransform>,
-                Changed<InheritedVisibility>,
-                Changed<CalculatedClip>,
-                Changed<BackgroundGradient>,
-                Changed<BorderGradient>,
-            )>,
+            (
+                Or<(
+                    Changed<ComputedNode>,
+                    Changed<ComputedStackIndex>,
+                    Changed<ComputedUiTargetCamera>,
+                    Changed<ComputedUiRenderTargetInfo>,
+                    Changed<UiGlobalTransform>,
+                    Changed<InheritedVisibility>,
+                    Changed<CalculatedClip>,
+                    Changed<BackgroundGradient>,
+                    Changed<BorderGradient>,
+                )>,
+                // What sleeps beneath a closed node is not scanned: it is
+                // extracted afresh the frame it wakes.
+                Without<bevy_ui::InClosedSubtree>,
+            ),
         >,
     >,
     unfilitered_gradients_query: Extract<
@@ -392,6 +397,7 @@ pub fn extract_gradients(
         mut removed_calculated_clip_query,
         mut removed_background_gradient_query,
         mut removed_border_gradient_query,
+        mut woken_query,
     ): (
         Extract<RemovedComponents<ComputedNode>>,
         Extract<RemovedComponents<ComputedStackIndex>>,
@@ -402,6 +408,7 @@ pub fn extract_gradients(
         Extract<RemovedComponents<CalculatedClip>>,
         Extract<RemovedComponents<BackgroundGradient>>,
         Extract<RemovedComponents<BorderGradient>>,
+        Extract<RemovedComponents<bevy_ui::InClosedSubtree>>,
     ),
     camera_map: Extract<UiCameraMap>,
     mut nodes_processed_this_frame: Local<MainEntityHashSet>,
@@ -423,6 +430,12 @@ pub fn extract_gradients(
     ) in gradients_query.iter().chain(
         removed_calculated_clip_query
             .read()
+            // A woken node the scan did not find changed.
+            .chain(
+                woken_query
+                    .read()
+                    .filter(|&entity| !gradients_query.contains(entity)),
+            )
             .filter_map(|entity| unfilitered_gradients_query.get(entity).ok()),
     ) {
         let main_entity = MainEntity::from(entity);

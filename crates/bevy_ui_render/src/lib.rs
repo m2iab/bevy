@@ -14,6 +14,8 @@ mod image;
 pub use image::ImageNodeAssetChangedSystems;
 mod pipeline;
 pub mod render_pass;
+#[cfg(test)]
+mod sleeping_tests;
 mod text;
 pub mod ui_material;
 mod ui_material_pipeline;
@@ -478,6 +480,9 @@ pub fn extract_uinode_changes(
                     )>,
                     Or<(Changed<StrikethroughColor>, Changed<UnderlineColor>)>,
                 )>,
+                // What sleeps beneath a closed node is not scanned: nothing
+                // draws it, and it is extracted afresh the frame it wakes.
+                Without<bevy_ui::InClosedSubtree>,
             ),
         >,
     >,
@@ -498,6 +503,7 @@ pub fn extract_uinode_changes(
                     Changed<StrikethroughColor>,
                     Changed<UnderlineColor>,
                 )>,
+                Without<bevy_ui::InClosedSubtree>,
             ),
         >,
     >,
@@ -564,10 +570,15 @@ pub fn extract_uinode_changes(
         mut removed_strikethrough_color_query,
         mut removed_underline_color_query,
         mut removed_inline_image_query,
+        mut woken_query,
     ): (
         Extract<RemovedComponents<StrikethroughColor>>,
         Extract<RemovedComponents<UnderlineColor>>,
         Extract<RemovedComponents<InlineImage>>,
+        // An entity whose `InClosedSubtree` came off woke this frame: what
+        // changed on it in its sleep was not scanned for, so it is taken as
+        // changed.
+        Extract<RemovedComponents<bevy_ui::InClosedSubtree>>,
     ),
     #[cfg(feature = "bevy_ui_debug")] mut removed_debug_options_query: Extract<
         RemovedComponents<UiDebugOptions>,
@@ -629,6 +640,7 @@ pub fn extract_uinode_changes(
             .chain(removed_strikethrough_color_query.read())
             .chain(removed_underline_color_query.read())
             .chain(removed_inline_image_query.read())
+            .chain(woken_query.read())
         {
             process_changed_entity(
                 main_entity.into(),

@@ -31,8 +31,8 @@ mod accessibility;
 pub use accessibility::AccessibilityUiSystems;
 mod closed;
 pub use closed::{
-    update_closed_subtrees, ClosedSubtree, ClosedSubtreeChanges, ClosedSubtreeInputs,
-    SkipClosedSubtrees,
+    repropagate_woken, update_closed_subtrees, ClosedSubtree, ClosedSubtreeChanges,
+    ClosedSubtreeInputs, InClosedSubtree, SkipClosedSubtrees, SleepLooks, Slept,
 };
 // This module is not re-exported, but is instead made public.
 // This is intended to discourage accidental use of the experimental API.
@@ -177,16 +177,20 @@ impl Plugin for UiPlugin {
                 PostUpdate,
                 PropagateSet::<ComputedUiTargetCamera>::default().in_set(UiSystems::Propagate),
             )
-            .add_plugins(HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(
-                PostUpdate,
-            ))
+            // What sleeps beneath a closed node (closed.rs) is left out of
+            // the propagation, and caught up when it wakes.
+            .add_plugins(HierarchyPropagatePlugin::<
+                ComputedUiTargetCamera,
+                Without<InClosedSubtree>,
+            >::new(PostUpdate))
             .configure_sets(
                 PostUpdate,
                 PropagateSet::<ComputedUiRenderTargetInfo>::default().in_set(UiSystems::Propagate),
             )
-            .add_plugins(HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(
-                PostUpdate,
-            ))
+            .add_plugins(HierarchyPropagatePlugin::<
+                ComputedUiRenderTargetInfo,
+                Without<InClosedSubtree>,
+            >::new(PostUpdate))
             .add_systems(
                 PreUpdate,
                 ui_focus_system.in_set(UiSystems::Focus).after(InputSystems),
@@ -203,6 +207,12 @@ impl Plugin for UiPlugin {
             PostUpdate,
             (
                 update_closed_subtrees.in_set(UiSystems::Prepare),
+                (
+                    repropagate_woken::<ComputedUiTargetCamera>,
+                    repropagate_woken::<ComputedUiRenderTargetInfo>,
+                )
+                    .after(update_closed_subtrees)
+                    .in_set(UiSystems::Prepare),
                 propagate_ui_target_cameras
                     .in_set(UiSystems::Prepare)
                     .before(bevy_app::TransformGizmoRenderStep),
@@ -229,6 +239,14 @@ impl Plugin for UiPlugin {
             ),
         );
 
+        // Nothing scans a sleeper for a new parent (closed.rs).
+        app.add_observer(closed::note_reparented_sleeper);
+        // Registered now, the two bundles have low ids: an archetype's insert
+        // edges are an array as long as the highest bundle id it has seen.
+        app.world_mut().register_bundle::<ClosedSubtree>();
+        app.world_mut()
+            .register_bundle::<(InClosedSubtree, bevy_text::TextUnwatched)>();
+
         app.add_plugins(accessibility::AccessibilityPlugin);
 
         app.add_observer(interaction_states::on_add_disabled)
@@ -247,6 +265,12 @@ impl Plugin for UiPlugin {
 }
 
 fn build_text_interop(app: &mut App) {
+    // A text that woke this frame is named to `detect_text_needs_rerender`
+    // by `update_closed_subtrees`: before it runs.
+    app.configure_sets(
+        PostUpdate,
+        UiSystems::Prepare.before(detect_text_needs_rerender),
+    );
     app.add_systems(
         PostUpdate,
         (

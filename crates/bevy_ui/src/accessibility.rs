@@ -4,6 +4,7 @@
 )]
 use crate::prelude::Button;
 use crate::{
+    closed::{ClosedSubtreeChanges, InClosedSubtree, SleepLooks, Slept},
     experimental::UiChildren,
     prelude::Label,
     ui_transform::UiGlobalTransform,
@@ -13,7 +14,7 @@ use crate::{
 use bevy_a11y::{AccessibilityNode, AccessibilitySystems};
 use bevy_app::{App, Plugin, PostUpdate};
 use bevy_ecs::{
-    change_detection::DetectChanges,
+    change_detection::{DetectChanges, Mut},
     component::Component,
     hierarchy::ChildOf,
     lifecycle::HookContext,
@@ -21,7 +22,7 @@ use bevy_ecs::{
     query::{Changed, With, Without},
     reflect::ReflectComponent,
     schedule::{IntoScheduleConfigs, SystemSet},
-    system::{Commands, Query},
+    system::{Commands, Local, Query, Res, SystemChangeTick},
     world::{DeferredWorld, Ref},
 };
 use bevy_math::Affine2;
@@ -51,23 +52,53 @@ fn calc_label(
 }
 
 fn sync_bounds_and_transforms(
-    mut accessible_nodes_query: Query<(
-        &mut AccessibilityNode,
+    mut accessible_nodes_query: Query<
+        (
+            Entity,
+            &mut AccessibilityNode,
+            Ref<ComputedNode>,
+            Ref<UiGlobalTransform>,
+            Option<&ChildOf>,
+        ),
+        Without<InClosedSubtree>,
+    >,
+    accessible_transform_query: Query<Ref<UiGlobalTransform>, With<AccessibilityNode>>,
+    closed_changes: Option<Res<ClosedSubtreeChanges>>,
+    mut looks: Local<SleepLooks>,
+    ticks: SystemChangeTick,
+) {
+    if let Some(closed_changes) = &closed_changes {
+        looks.look(closed_changes.sleeps(), &ticks);
+    }
+    // What sleeps beneath a closed node (closed.rs) is left out of the
+    // query. A node that woke this frame is tested for the same changes,
+    // over its sleep.
+    let woken = closed_changes
+        .as_deref()
+        .filter(|changes| !changes.none_woke());
+
+    let sync = |(_, mut accessible, node, ui_transform, maybe_child_of): (
+        Entity,
+        Mut<AccessibilityNode>,
         Ref<ComputedNode>,
         Ref<UiGlobalTransform>,
         Option<&ChildOf>,
-    )>,
-    accessible_transform_query: Query<Ref<UiGlobalTransform>, With<AccessibilityNode>>,
-) {
-    for (mut accessible, node, ui_transform, maybe_child_of) in &mut accessible_nodes_query {
+    ),
+                slept: Option<Slept>| {
         let maybe_parent_transform = maybe_child_of
             .and_then(|child_of| accessible_transform_query.get(child_of.parent()).ok());
+        let changed = |component: &dyn DetectChanges| match slept {
+            Some(slept) => slept.saw(component.last_changed()),
+            None => component.is_changed(),
+        };
 
-        if !(node.is_changed()
-            || ui_transform.is_changed()
-            || maybe_parent_transform.is_some_and(|transform| transform.is_changed()))
+        if !(changed(&node)
+            || changed(&ui_transform)
+            || maybe_parent_transform
+                .as_ref()
+                .is_some_and(|transform| changed(transform)))
         {
-            continue;
+            return;
         }
 
         accessible.set_bounds(Rect::new(
@@ -87,6 +118,18 @@ fn sync_bounds_and_transforms(
             accessible.set_transform(Affine::new(transform.to_cols_array().map(f64::from)));
         } else {
             accessible.clear_transform();
+        }
+    };
+
+    for item in &mut accessible_nodes_query {
+        // A woken node is taken once, below.
+        if woken.is_none_or(|woken| woken.woke(item.0).is_none()) {
+            sync(item, None);
+        }
+    }
+    for (entity, sleep) in woken.into_iter().flat_map(ClosedSubtreeChanges::woken) {
+        if let Ok(item) = accessible_nodes_query.get_mut(entity) {
+            sync(item, Some(looks.slept(sleep, ticks.this_run())));
         }
     }
 }

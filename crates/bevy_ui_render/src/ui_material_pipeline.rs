@@ -342,15 +342,20 @@ pub fn extract_ui_material_nodes<M: UiMaterial>(
                 Option<&CalculatedClip>,
                 &ComputedUiTargetCamera,
             ),
-            Or<(
-                Changed<ComputedNode>,
-                Changed<ComputedStackIndex>,
-                Changed<UiGlobalTransform>,
-                Changed<MaterialNode<M>>,
-                Changed<InheritedVisibility>,
-                Changed<CalculatedClip>,
-                Changed<ComputedUiTargetCamera>,
-            )>,
+            (
+                Or<(
+                    Changed<ComputedNode>,
+                    Changed<ComputedStackIndex>,
+                    Changed<UiGlobalTransform>,
+                    Changed<MaterialNode<M>>,
+                    Changed<InheritedVisibility>,
+                    Changed<CalculatedClip>,
+                    Changed<ComputedUiTargetCamera>,
+                )>,
+                // What sleeps beneath a closed node is not scanned: it is
+                // extracted afresh the frame it wakes.
+                Without<bevy_ui::InClosedSubtree>,
+            ),
         >,
     >,
     unfiltered_uinode_query: Extract<
@@ -374,6 +379,7 @@ pub fn extract_ui_material_nodes<M: UiMaterial>(
         mut removed_inherited_visibility_query,
         mut removed_calculated_clip_query,
         mut removed_computed_ui_target_camera_query,
+        mut woken_query,
     ): (
         Extract<RemovedComponents<ComputedNode>>,
         Extract<RemovedComponents<ComputedStackIndex>>,
@@ -382,6 +388,7 @@ pub fn extract_ui_material_nodes<M: UiMaterial>(
         Extract<RemovedComponents<InheritedVisibility>>,
         Extract<RemovedComponents<CalculatedClip>>,
         Extract<RemovedComponents<ComputedUiTargetCamera>>,
+        Extract<RemovedComponents<bevy_ui::InClosedSubtree>>,
     ),
     mut nodes_to_reextract_next_frame: Local<MainEntityHashSet>,
     mut nodes_processed_this_frame: Local<MainEntityHashSet>,
@@ -404,6 +411,8 @@ pub fn extract_ui_material_nodes<M: UiMaterial>(
             .into_iter()
             .map(|main_entity| main_entity.entity())
             .chain(removed_calculated_clip_query.read())
+            // A node that woke this frame.
+            .chain(woken_query.read())
             .filter_map(|entity| unfiltered_uinode_query.get(entity).ok()),
     ) {
         let main_entity = MainEntity::from(entity);
