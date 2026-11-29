@@ -302,8 +302,11 @@ fn build_text_interop(app: &mut App) {
                 .in_set(UiSystems::PostLayout)
                 .after(bevy_text::load_font_assets_into_font_collection)
                 .before(bevy_asset::AssetEventSystems)
-                // Text2d and bevy_ui text are entirely on separate entities
-                .ambiguous_with(bevy_sprite::update_text2d_layout)
+                // Text2d and bevy_ui text are entirely on separate entities,
+                // but their glyphs go into the same textures, in the order
+                // they are laid out in: which of the two comes first is
+                // settled, so that a glyph lies where it lay in the last run.
+                .after(bevy_sprite::update_text2d_layout)
                 .ambiguous_with(bevy_sprite::calculate_bounds_text2d),
             (
                 widget::update_editable_text_content_size,
@@ -329,8 +332,9 @@ fn build_text_interop(app: &mut App) {
                 // which should be processed ASAP.
                 .before(bevy_input_focus::InputFocusSystems::FocusChangeEvents)
                 .before(bevy_asset::AssetEventSystems)
-                .ambiguous_with(widget::text_system)
-                .ambiguous_with(bevy_sprite::update_text2d_layout)
+                // Its glyphs go into the textures the other texts' go into:
+                // after theirs, every run.
+                .after(widget::text_system)
                 .ambiguous_with(bevy_sprite::calculate_bounds_text2d),
             sync_font_size_to_em_size
                 .in_set(UiSystems::Content)

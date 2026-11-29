@@ -415,7 +415,8 @@ pub fn update_editable_text_layout(
                                         .normalized_coords(coords)
                                         .build();
                                     add_glyph_to_atlas(
-                                        font_atlases,
+                                        &mut font_atlas_set,
+                                        font_atlas_key,
                                         textures.as_mut(),
                                         &mut scaler,
                                         text_font.font_smoothing,

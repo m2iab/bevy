@@ -414,7 +414,8 @@ impl TextPipeline {
                                         );
                                     }
                                     add_glyph_to_atlas(
-                                        font_atlases,
+                                        font_atlas_set,
+                                        font_atlas_key,
                                         textures,
                                         maybe_scaler.as_mut().unwrap(),
                                         font_smoothing,

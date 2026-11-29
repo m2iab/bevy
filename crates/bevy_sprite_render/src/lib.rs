@@ -48,7 +48,9 @@ use bevy_render::{
 use bevy_sprite::Sprite;
 
 #[cfg(feature = "bevy_text")]
-pub use crate::text2d::extract_text2d_sprite;
+pub use crate::text2d::{
+    copy_glyph_page_writes, extract_glyph_pages, extract_text2d_sprite, GlyphPageCopies,
+};
 
 /// Adds support for 2D sprite rendering.
 #[derive(Default)]
@@ -74,6 +76,17 @@ impl Plugin for SpriteRenderPlugin {
         ));
         app.register_required_components::<Sprite, SyncToRenderWorld>();
 
+        #[cfg(feature = "bevy_text")]
+        if app.get_sub_app(RenderApp).is_some() {
+            // This renderer copies the glyphs added to the font atlases'
+            // pages to the GPU itself (`copy_glyph_page_writes`), so a new
+            // glyph need not send its whole page again.
+            app.init_resource::<bevy_text::FontAtlasSet>();
+            app.world_mut()
+                .resource_mut::<bevy_text::FontAtlasSet>()
+                .set_renderer_copies_writes(true);
+        }
+
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .init_resource::<ImageBindGroups>()
@@ -82,7 +95,10 @@ impl Plugin for SpriteRenderPlugin {
                 .init_resource::<ExtractedSprites>()
                 .init_resource::<ExtractedSlices>()
                 .init_resource::<SpriteAssetEvents>()
-                .init_resource::<SpriteBatches>()
+                .init_resource::<SpriteBatches>();
+            #[cfg(feature = "bevy_text")]
+            render_app.init_resource::<GlyphPageCopies>();
+            render_app
                 .add_render_command::<Transparent2d, DrawSprite>()
                 .add_systems(RenderStartup, init_sprite_pipeline)
                 .add_systems(
@@ -91,11 +107,21 @@ impl Plugin for SpriteRenderPlugin {
                         extract_sprite_events,
                         #[cfg(feature = "bevy_text")]
                         extract_text2d_sprite,
+                        #[cfg(feature = "bevy_text")]
+                        extract_glyph_pages,
                     ),
                 )
                 .add_systems(
                     Render,
                     (
+                        #[cfg(feature = "bevy_text")]
+                        copy_glyph_page_writes
+                            .in_set(RenderSystems::PrepareAssets)
+                            .after(
+                                bevy_render::render_asset::prepare_assets::<
+                                    bevy_render::texture::GpuImage,
+                                >,
+                            ),
                         queue_sprites
                             .in_set(RenderSystems::Queue)
                             .ambiguous_with(queue_material2d_meshes),

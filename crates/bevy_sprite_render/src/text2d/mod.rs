@@ -1,3 +1,7 @@
+mod glyph_pages;
+
+pub use glyph_pages::*;
+
 use crate::{
     ExtractedSlice, ExtractedSlices, ExtractedSprite, ExtractedSpriteKind, ExtractedSprites,
 };

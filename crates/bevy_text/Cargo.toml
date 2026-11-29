@@ -35,6 +35,7 @@ bevy_platform = { path = "../bevy_platform", version = "0.20.1", default-feature
 ] }
 
 # other
+guillotiere = "0.7.0"
 wgpu-types = { version = "30", default-features = false }
 thiserror = { version = "2", default-features = false }
 serde = { version = "1", features = ["derive"] }

@@ -5394,6 +5394,14 @@ doc-scrape-examples = true
 hidden = true
 
 [[example]]
+name = "ui_proof"
+path = "examples/testbed/ui_proof.rs"
+doc-scrape-examples = true
+
+[package.metadata.example.ui_proof]
+hidden = true
+
+[[example]]
 name = "testbed_full_ui"
 path = "examples/testbed/full_ui.rs"
 doc-scrape-examples = true

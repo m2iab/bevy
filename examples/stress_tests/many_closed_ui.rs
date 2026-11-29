@@ -7,7 +7,10 @@
 //! number of frames, and prints the mean frame time, the archetype count and,
 //! built with `--features trace,debug` (the spans, and their systems' names), the
 //! mean time of every system: in steady
-//! frames, and in the frames the large screen opens and closes.
+//! frames, and in the frames the large screen opens and closes. It also
+//! prints what the UI pass drew in the last frame (items and draws) and what
+//! the font atlases hold (textures, glyphs, and bytes in the main world and on
+//! the GPU).
 //!
 //! ```text
 //! cargo run --release --features trace,debug --example many_closed_ui -- --toggle 60
@@ -46,6 +49,10 @@ use bevy::{
     window::ExitCondition,
     winit::WinitPlugin,
 };
+
+#[path = "../helpers/ui_stats.rs"]
+mod ui_stats;
+use ui_stats::{SharedUiStats, UiStatsPlugin};
 
 #[derive(FromArgs, Resource, Clone)]
 /// `many_closed_ui` UI benchmark: many root trees, most of them closed
@@ -241,6 +248,7 @@ fn main() {
             // time is all of its work.
             .disable::<PipelinedRenderingPlugin>(),
     )
+    .add_plugins(UiStatsPlugin)
     .insert_resource(SkipClosedSubtrees(!args.no_skip))
     .insert_resource(args.clone())
     .init_resource::<Frame>()
@@ -304,6 +312,18 @@ fn main() {
     println!(
         "nodes {nodes} shown {shown} roots {roots} archetypes {} ui_archetypes {ui_archetypes}",
         world.archetypes().len(),
+    );
+    let stats = world.resource::<SharedUiStats>().0.lock().unwrap().clone();
+    println!(
+        "ui items {} draws {} font_textures {} {:?} atlases {} glyphs {} main_bytes {} gpu_bytes {}",
+        stats.items(),
+        stats.draws(),
+        stats.pages.len(),
+        stats.page_sizes,
+        stats.atlases,
+        stats.glyphs,
+        stats.main_bytes,
+        stats.gpu_bytes,
     );
     for (kind, times) in times.iter().enumerate() {
         if times.is_empty() {

@@ -136,7 +136,8 @@ impl Plugin for TextPlugin {
                     .chain()
                     .after(PropagateSet::<TextFont>::default()),
             )
-            .add_systems(Last, trim_source_cache)
+            .add_systems(First, forget_glyph_page_writes)
+            .add_systems(Last, (trim_source_cache, evict_unused_glyphs))
             .add_systems(
                 PostUpdate,
                 apply_text_edits
