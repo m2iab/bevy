@@ -12,6 +12,8 @@ pub mod clipping;
 mod gradient;
 mod image;
 pub use image::ImageNodeAssetChangedSystems;
+mod order;
+pub use order::{sort_ui_phases, UiBatchGroup, UiDrawOrder, UiDrawOrderStats, UiItemExtent};
 mod pipeline;
 pub mod render_pass;
 #[cfg(test)]
@@ -56,8 +58,7 @@ use bevy_math::{proj, Affine2, FloatOrd, Rect, UVec4, Vec2};
 use bevy_render::{
     render_asset::RenderAssets,
     render_phase::{
-        sort_phase_system, AddRenderCommand, DrawFunctions, PhaseItem, PhaseItemExtraIndex,
-        ViewSortedRenderPhases,
+        AddRenderCommand, DrawFunctions, PhaseItem, PhaseItemExtraIndex, ViewSortedRenderPhases,
     },
     render_resource::*,
     renderer::{RenderDevice, RenderQueue},
@@ -90,6 +91,7 @@ pub use ui_material_pipeline::*;
 use ui_texture_slice_pipeline::UiTextureSlicerPlugin;
 
 use crate::clipping::clip_polygon;
+use crate::order::{ExtractedItem, InsertItem};
 use crate::shader_flags::INVERT;
 use crate::text::{calculate_text_scroll_clip, extract_preedit_underlines, extract_text_cursor};
 
@@ -240,6 +242,7 @@ impl Plugin for UiRenderPlugin {
             .init_gpu_resource::<UiMeta>()
             .init_resource::<ExtractedUiNodes>()
             .allow_ambiguous_resource::<ExtractedUiNodes>()
+            .init_resource::<UiDrawOrder>()
             .init_resource::<DrawFunctions<TransparentUi>>()
             .init_resource::<ViewSortedRenderPhases<TransparentUi>>()
             .allow_ambiguous_resource::<ViewSortedRenderPhases<TransparentUi>>()
@@ -290,7 +293,7 @@ impl Plugin for UiRenderPlugin {
                 Render,
                 (
                     queue_uinodes.in_set(RenderSystems::Queue),
-                    sort_phase_system::<TransparentUi>.in_set(RenderSystems::PhaseSort),
+                    sort_ui_phases.in_set(RenderSystems::PhaseSort),
                     prepare_uinodes.in_set(RenderSystems::PrepareBindGroups),
                     clear_batches.in_set(RenderSystems::Cleanup),
                 ),
@@ -400,6 +403,38 @@ pub struct ExtractedGlyph {
     pub color: LinearRgba,
     pub translation: Vec2,
     pub rect: Rect,
+}
+
+impl ExtractedItem for ExtractedUiNode {
+    fn extent(&self) -> UiItemExtent {
+        let group = if self.image == AssetId::default() {
+            UiBatchGroup::Any
+        } else {
+            UiBatchGroup::Asset(self.image.untyped())
+        };
+        match &self.item {
+            ExtractedUiItem::Node { rect, .. } => {
+                UiItemExtent::of_quad(self.transform, rect.size(), self.clip.as_ref(), group)
+            }
+            ExtractedUiItem::Glyphs { glyphs } => {
+                // The box around the glyphs' quads, where the text lays them out.
+                let mut around = Rect {
+                    min: Vec2::INFINITY,
+                    max: Vec2::NEG_INFINITY,
+                };
+                for glyph in glyphs {
+                    let half_size = 0.5 * glyph.rect.size();
+                    around.min = around.min.min(glyph.translation - half_size);
+                    around.max = around.max.max(glyph.translation + half_size);
+                }
+                if glyphs.is_empty() {
+                    UiItemExtent::nothing(group)
+                } else {
+                    UiItemExtent::of_rect(self.transform, around, self.clip.as_ref(), group)
+                }
+            }
+        }
+    }
 }
 
 /// The list of UI nodes, as well as the set of nodes that changed.
@@ -780,8 +815,8 @@ pub fn extract_uinode_background_colors(
         };
 
         if !background_color.is_fully_transparent() {
-            extracted_sub_uinodes.insert(
-                commands.spawn_empty().id(),
+            extracted_sub_uinodes.insert_item(
+                &mut commands,
                 ExtractedUiNode {
                     z_order: stack_index.0 as f32 + stack_z_offsets::BACKGROUND_COLOR,
                     clip: clip.cloned(),
@@ -807,8 +842,8 @@ pub fn extract_uinode_background_colors(
         if let Some(outer_color) = maybe_outer_color
             && !outer_color.0.is_fully_transparent()
         {
-            extracted_sub_uinodes.insert(
-                commands.spawn_empty().id(),
+            extracted_sub_uinodes.insert_item(
+                &mut commands,
                 ExtractedUiNode {
                     z_order: stack_index.0 as f32 + stack_z_offsets::BACKGROUND_COLOR,
                     clip: clip.cloned(),
@@ -885,8 +920,8 @@ pub fn extract_inline_images(
                 .entry(entity.into())
                 .or_insert_with(|| (extracted_camera_entity, Default::default()))
                 .1
-                .insert(
-                    commands.spawn_empty().id(),
+                .insert_item(
+                    &mut commands,
                     ExtractedUiNode {
                         z_order: stack_index.0 as f32 + stack_z_offsets::INLINE_IMAGE,
                         clip: clip.cloned(),
@@ -1036,8 +1071,8 @@ pub fn extract_uinode_images(
             .entry(entity.into())
             .or_insert_with(|| (extracted_camera_entity, Default::default()))
             .1
-            .insert(
-                commands.spawn_empty().id(),
+            .insert_item(
+                &mut commands,
                 ExtractedUiNode {
                     z_order: stack_index.0 as f32 + stack_z_offsets::IMAGE,
                     clip: clip.cloned(),
@@ -1167,7 +1202,7 @@ pub fn extract_uinode_borders(
                     .entry(entity.into())
                     .or_insert_with(|| (extracted_camera_entity, Default::default()))
                     .1
-                    .insert(commands.spawn_empty().id(), node);
+                    .insert_item(&mut commands, node);
             }
         }
 
@@ -1183,8 +1218,8 @@ pub fn extract_uinode_borders(
                 .entry(entity.into())
                 .or_insert_with(|| (extracted_camera_entity, Default::default()))
                 .1
-                .insert(
-                    commands.spawn_empty().id(),
+                .insert_item(
+                    &mut commands,
                     ExtractedUiNode {
                         z_order: stack_index.0 as f32 + stack_z_offsets::BORDER,
                         image,
@@ -1453,8 +1488,8 @@ pub fn extract_viewport_nodes(
             .entry(entity.into())
             .or_insert_with(|| (extracted_camera_entity, Default::default()))
             .1
-            .insert(
-                commands.spawn_empty().id(),
+            .insert_item(
+                &mut commands,
                 ExtractedUiNode {
                     z_order: stack_index.0 as f32 + stack_z_offsets::IMAGE,
                     clip: clip.cloned(),
@@ -1604,8 +1639,8 @@ pub fn extract_text_sections(
                     .entry(entity.into())
                     .or_insert_with(|| (extracted_camera_entity, Default::default()))
                     .1
-                    .insert(
-                        commands.spawn_empty().id(),
+                    .insert_item(
+                        &mut commands,
                         ExtractedUiNode {
                             z_order: stack_index.0 as f32 + stack_z_offsets::TEXT,
                             image: atlas_info.texture,
@@ -1706,8 +1741,8 @@ pub fn extract_text_shadows(
                     .entry(entity.into())
                     .or_insert_with(|| (extracted_camera_entity, Default::default()))
                     .1
-                    .insert(
-                        commands.spawn_empty().id(),
+                    .insert_item(
+                        &mut commands,
                         ExtractedUiNode {
                             transform: node_transform,
                             z_order: stack_index.0 as f32 + stack_z_offsets::TEXT,
@@ -1740,8 +1775,8 @@ pub fn extract_text_shadows(
                     .entry(entity.into())
                     .or_insert_with(|| (extracted_camera_entity, Default::default()))
                     .1
-                    .insert(
-                        commands.spawn_empty().id(),
+                    .insert_item(
+                        &mut commands,
                         ExtractedUiNode {
                             z_order: stack_index.0 as f32 + stack_z_offsets::TEXT,
                             clip: clip.clone(),
@@ -1771,8 +1806,8 @@ pub fn extract_text_shadows(
                     .entry(entity.into())
                     .or_insert_with(|| (extracted_camera_entity, Default::default()))
                     .1
-                    .insert(
-                        commands.spawn_empty().id(),
+                    .insert_item(
+                        &mut commands,
                         ExtractedUiNode {
                             z_order: stack_index.0 as f32 + stack_z_offsets::TEXT,
                             clip: clip.clone(),
@@ -1886,8 +1921,8 @@ pub fn extract_text_decorations(
                     .entry(entity.into())
                     .or_insert_with(|| (extracted_camera_entity, Default::default()))
                     .1
-                    .insert(
-                        commands.spawn_empty().id(),
+                    .insert_item(
+                        &mut commands,
                         ExtractedUiNode {
                             z_order: stack_index.0 as f32 + stack_z_offsets::TEXT,
                             clip: clip.clone(),
@@ -1921,8 +1956,8 @@ pub fn extract_text_decorations(
                     .entry(entity.into())
                     .or_insert_with(|| (extracted_camera_entity, Default::default()))
                     .1
-                    .insert(
-                        commands.spawn_empty().id(),
+                    .insert_item(
+                        &mut commands,
                         ExtractedUiNode {
                             z_order: stack_index.0 as f32 + stack_z_offsets::TEXT_STRIKETHROUGH,
                             clip: clip.clone(),
@@ -1957,8 +1992,8 @@ pub fn extract_text_decorations(
                     .entry(entity.into())
                     .or_insert_with(|| (extracted_camera_entity, Default::default()))
                     .1
-                    .insert(
-                        commands.spawn_empty().id(),
+                    .insert_item(
+                        &mut commands,
                         ExtractedUiNode {
                             z_order: stack_index.0 as f32 + stack_z_offsets::TEXT_STRIKETHROUGH,
                             clip: clip.clone(),

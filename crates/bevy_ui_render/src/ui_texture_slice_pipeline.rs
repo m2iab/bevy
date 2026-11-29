@@ -1,3 +1,5 @@
+use crate::order::{ExtractedItem, InsertItem};
+use crate::{UiBatchGroup, UiItemExtent};
 use core::{hash::Hash, ops::Range};
 
 use crate::clipping::clip_polygon;
@@ -205,6 +207,17 @@ pub struct ExtractedUiTextureSlice {
     pub inverse_scale_factor: f32,
 }
 
+impl ExtractedItem for ExtractedUiTextureSlice {
+    fn extent(&self) -> UiItemExtent {
+        UiItemExtent::of_quad(
+            self.transform,
+            self.rect.size(),
+            self.clip.as_ref(),
+            UiBatchGroup::Asset(self.image.untyped()),
+        )
+    }
+}
+
 /// A render-world resource that stores all texture slices in the scene.
 #[derive(Resource, Default)]
 pub struct ExtractedUiTextureSlices {
@@ -375,8 +388,8 @@ pub fn extract_ui_texture_slices(
             .entry(main_entity)
             .or_insert_with(|| (extracted_camera_entity, Default::default()))
             .1
-            .insert(
-                commands.spawn_empty().id(),
+            .insert_item(
+                &mut commands,
                 ExtractedUiTextureSlice {
                     stack_index: stack_index.0,
                     transform: Affine2::from(*transform)

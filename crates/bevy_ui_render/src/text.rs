@@ -1,3 +1,4 @@
+use crate::order::InsertItem;
 use bevy_asset::AssetId;
 use bevy_camera::visibility::InheritedVisibility;
 use bevy_color::Alpha;
@@ -161,8 +162,8 @@ pub fn extract_text_cursor(
                     .entry(entity.into())
                     .or_insert_with(|| (extracted_camera_entity, Default::default()))
                     .1
-                    .insert(
-                        commands.spawn_empty().id(),
+                    .insert_item(
+                        &mut commands,
                         ExtractedUiNode {
                             z_order: stack_index.0 as f32 + stack_z_offsets::TEXT_SELECTION,
                             clip: clip.clone(),
@@ -196,8 +197,8 @@ pub fn extract_text_cursor(
                 .entry(entity.into())
                 .or_insert_with(|| (extracted_camera_entity, Default::default()))
                 .1
-                .insert(
-                    commands.spawn_empty().id(),
+                .insert_item(
+                    &mut commands,
                     ExtractedUiNode {
                         z_order: stack_index.0 as f32 + stack_z_offsets::TEXT_CURSOR,
                         clip: clip.clone(),
@@ -288,8 +289,8 @@ pub fn extract_preedit_underlines(
                 .entry(entity.into())
                 .or_insert_with(|| (extracted_camera_entity, Default::default()))
                 .1
-                .insert(
-                    commands.spawn_empty().id(),
+                .insert_item(
+                    &mut commands,
                     ExtractedUiNode {
                         z_order: stack_index.0 as f32 + stack_z_offsets::TEXT_STRIKETHROUGH,
                         clip: clip.clone(),

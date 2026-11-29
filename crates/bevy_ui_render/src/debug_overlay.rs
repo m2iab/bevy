@@ -3,6 +3,7 @@ use super::ExtractedUiNode;
 use super::ExtractedUiNodes;
 use super::NodeType;
 use super::UiCameraMap;
+use crate::order::InsertItem;
 use crate::shader_flags;
 use bevy_asset::AssetId;
 use bevy_camera::visibility::InheritedVisibility;
@@ -226,8 +227,8 @@ pub fn extract_debug_overlay(
                 .entry(entity.into())
                 .or_insert_with(|| (extracted_camera_entity, Default::default()))
                 .1
-                .insert(
-                    commands.spawn_empty().id(),
+                .insert_item(
+                    &mut commands,
                     ExtractedUiNode {
                         // Keep all overlays above UI, and nudge each type slightly in Z so ordering is stable.
                         z_order,

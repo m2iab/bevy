@@ -1,3 +1,5 @@
+use crate::order::{ExtractedItem, InsertItem};
+use crate::{UiBatchGroup, UiItemExtent};
 use core::{
     f32::consts::{FRAC_PI_2, TAU},
     hash::Hash,
@@ -245,6 +247,17 @@ pub struct ExtractedGradient {
     pub border: BorderRect,
     pub resolved_gradient: ResolvedGradient,
     pub color_space: InterpolationColorSpace,
+}
+
+impl ExtractedItem for ExtractedGradient {
+    fn extent(&self) -> UiItemExtent {
+        UiItemExtent::of_quad(
+            self.transform,
+            self.rect.size(),
+            self.clip.as_ref(),
+            UiBatchGroup::Any,
+        )
+    }
 }
 
 /// A render-world resource that stores all gradients in the scene.
@@ -496,8 +509,8 @@ pub fn extract_gradients(
                         .entry(main_entity)
                         .or_insert_with(|| (extracted_camera_entity, Default::default()))
                         .1
-                        .insert(
-                            commands.spawn_empty().id(),
+                        .insert_item(
+                            &mut commands,
                             ExtractedGradient {
                                 stack_index: stack_index.0,
                                 transform: transform.into(),
@@ -539,8 +552,8 @@ pub fn extract_gradients(
                             .entry(main_entity)
                             .or_insert_with(|| (extracted_camera_entity, Default::default()))
                             .1
-                            .insert(
-                                commands.spawn_empty().id(),
+                            .insert_item(
+                                &mut commands,
                                 ExtractedGradient {
                                     stack_index: stack_index.0,
                                     transform: transform.into(),
@@ -598,8 +611,8 @@ pub fn extract_gradients(
                             .entry(main_entity)
                             .or_insert_with(|| (extracted_camera_entity, Default::default()))
                             .1
-                            .insert(
-                                commands.spawn_empty().id(),
+                            .insert_item(
+                                &mut commands,
                                 ExtractedGradient {
                                     stack_index: stack_index.0,
                                     transform: transform.into(),
@@ -659,8 +672,8 @@ pub fn extract_gradients(
                             .entry(main_entity)
                             .or_insert_with(|| (extracted_camera_entity, Default::default()))
                             .1
-                            .insert(
-                                commands.spawn_empty().id(),
+                            .insert_item(
+                                &mut commands,
                                 ExtractedGradient {
                                     stack_index: stack_index.0,
                                     transform: transform.into(),
@@ -873,6 +886,10 @@ pub fn prepare_gradient(
         let mut indices_index = 0;
 
         for ui_phase in phases.values_mut() {
+            // The batch that a gradient goes on if it is the next item of the
+            // phase: the batch's first item, the item it would be next at,
+            // and its pipeline. Gradients one after the other are one draw.
+            let mut open: Option<(usize, usize, CachedRenderPipelineId)> = None;
             for item_index in 0..ui_phase.items.len() {
                 let item = &mut ui_phase.items[item_index];
                 if let Some(gradient) = extracted_gradients
@@ -880,7 +897,19 @@ pub fn prepare_gradient(
                     .get(&item.main_entity())
                     .and_then(|(_, subgradients)| subgradients.get(&item.entity()))
                 {
-                    *item.batch_range_mut() = item_index as u32..item_index as u32 + 1;
+                    // It draws nothing until it is found to have something to draw.
+                    *item.batch_range_mut() = item_index as u32..item_index as u32;
+                    let item_entity = item.entity();
+                    let item_pipeline = item.pipeline;
+                    // A gradient with nothing to draw does not come between
+                    // the gradients before and after it.
+                    let pass_over = |open: &mut Option<(usize, usize, CachedRenderPipelineId)>| {
+                        if let Some((_, next, _)) = open
+                            && *next == item_index
+                        {
+                            *next += 1;
+                        }
+                    };
                     let uinode_rect = gradient.rect;
 
                     let rect_size = uinode_rect.size();
@@ -931,6 +960,7 @@ pub fn prepare_gradient(
                         |a, b, t| (a.0.lerp(b.0, t), a.1.lerp(b.1, t)),
                     );
                     if vertices.is_empty() {
+                        pass_over(&mut open);
                         continue;
                     }
                     let segment_index_count = 3 * (vertices.len() as u32 - 2);
@@ -997,14 +1027,30 @@ pub fn prepare_gradient(
                     if 0 < segment_count {
                         let vertices_count = segment_index_count * segment_count;
 
-                        batches.push((
-                            item.entity(),
-                            GradientBatch {
-                                range: vertices_index..(vertices_index + vertices_count),
-                            },
-                        ));
+                        match (open, batches.last_mut()) {
+                            (Some((first, next, pipeline)), Some((_, batch)))
+                                if next == item_index && pipeline == item_pipeline =>
+                            {
+                                batch.range.end += vertices_count;
+                                ui_phase.items[first].batch_range_mut().end += 1;
+                                open = Some((first, item_index + 1, pipeline));
+                            }
+                            _ => {
+                                batches.push((
+                                    item_entity,
+                                    GradientBatch {
+                                        range: vertices_index..(vertices_index + vertices_count),
+                                    },
+                                ));
+                                *ui_phase.items[item_index].batch_range_mut() =
+                                    item_index as u32..item_index as u32 + 1;
+                                open = Some((item_index, item_index + 1, item_pipeline));
+                            }
+                        }
 
                         vertices_index += vertices_count;
+                    } else {
+                        pass_over(&mut open);
                     }
                 }
             }

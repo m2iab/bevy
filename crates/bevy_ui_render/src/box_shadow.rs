@@ -1,5 +1,7 @@
 //! Box shadows rendering
 
+use crate::order::{ExtractedItem, InsertItem};
+use crate::{UiBatchGroup, UiItemExtent};
 use core::{hash::Hash, ops::Range};
 
 use bevy_app::prelude::*;
@@ -196,6 +198,17 @@ pub struct ExtractedBoxShadow {
     pub size: Vec2,
 }
 
+impl ExtractedItem for ExtractedBoxShadow {
+    fn extent(&self) -> UiItemExtent {
+        UiItemExtent::of_quad(
+            self.transform,
+            self.bounds,
+            self.clip.as_ref(),
+            UiBatchGroup::Any,
+        )
+    }
+}
+
 /// List of extracted shadows to be sorted and queued for rendering
 #[derive(Resource, Default)]
 pub struct ExtractedBoxShadows {
@@ -368,8 +381,8 @@ pub fn extract_shadows(
                 .entry(main_entity)
                 .or_insert_with(|| (extracted_camera_entity, Default::default()))
                 .1
-                .insert(
-                    commands.spawn_empty().id(),
+                .insert_item(
+                    &mut commands,
                     ExtractedBoxShadow {
                         stack_index: stack_index.0,
                         transform: Affine2::from(transform) * Affine2::from_translation(offset),
@@ -504,6 +517,10 @@ pub fn prepare_shadows(
         let mut indices_index = 0;
 
         for ui_phase in phases.values_mut() {
+            // The batch that a shadow goes on if it is the next item of the
+            // phase: the batch's first item, the item it would be next at,
+            // and its pipeline. Shadows one after the other are one draw.
+            let mut open: Option<(usize, usize, CachedRenderPipelineId)> = None;
             for item_index in 0..ui_phase.items.len() {
                 let item = &mut ui_phase.items[item_index];
                 let Some((extracted_camera_entity, box_shadow)) = extracted_shadows
@@ -521,6 +538,8 @@ pub fn prepare_shadows(
                 // Initialize the batch range to be zero-length initially.
                 // We'll extend it as we accumulate items into this batch.
                 item.batch_range = (item_index as u32)..(item_index as u32);
+                let item_entity = item.entity();
+                let item_pipeline = item.pipeline;
                 let rect_size = box_shadow.bounds;
 
                 // Specify the corners of the node
@@ -546,6 +565,13 @@ pub fn prepare_shadows(
                     Vec2::lerp,
                 );
                 if vertices.is_empty() {
+                    // A shadow with nothing to draw does not come between
+                    // the shadows before and after it.
+                    if let Some((_, next, _)) = &mut open
+                        && *next == item_index
+                    {
+                        *next += 1;
+                    }
                     continue;
                 }
 
@@ -569,20 +595,30 @@ pub fn prepare_shadows(
 
                 let index_count = 3 * (vertices.len() as u32 - 2);
 
-                batches.push((
-                    item.entity(),
-                    UiShadowsBatch {
-                        range: vertices_index..vertices_index + index_count,
-                        camera: *extracted_camera_entity,
-                    },
-                ));
+                match (open, batches.last_mut()) {
+                    (Some((first, next, pipeline)), Some((_, batch)))
+                        if next == item_index && pipeline == item_pipeline =>
+                    {
+                        batch.range.end += index_count;
+                        ui_phase.items[first].batch_range_mut().end += 1;
+                        open = Some((first, item_index + 1, pipeline));
+                    }
+                    _ => {
+                        batches.push((
+                            item_entity,
+                            UiShadowsBatch {
+                                range: vertices_index..vertices_index + index_count,
+                                camera: *extracted_camera_entity,
+                            },
+                        ));
+                        *ui_phase.items[item_index].batch_range_mut() =
+                            item_index as u32..item_index as u32 + 1;
+                        open = Some((item_index, item_index + 1, item_pipeline));
+                    }
+                }
 
                 vertices_index += index_count;
                 indices_index += vertices.len() as u32;
-
-                // shadows are sent to the gpu non-batched
-                *ui_phase.items[item_index].batch_range_mut() =
-                    item_index as u32..item_index as u32 + 1;
             }
         }
         ui_meta.vertices.write_buffer(&render_device, &render_queue);

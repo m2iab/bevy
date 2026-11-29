@@ -1,6 +1,8 @@
 use crate::clipping::clip_polygon;
+use crate::order::{ExtractedItem, InsertItem};
 use crate::ui_material::{MaterialNode, UiMaterial, UiMaterialKey};
 use crate::*;
+use crate::{UiBatchGroup, UiItemExtent};
 use bevy_asset::*;
 use bevy_ecs::{
     prelude::{Component, With},
@@ -307,6 +309,17 @@ pub struct ExtractedUiMaterialNode<M: UiMaterial> {
     pub clip: Option<CalculatedClip>,
 }
 
+impl<M: UiMaterial> ExtractedItem for ExtractedUiMaterialNode<M> {
+    fn extent(&self) -> UiItemExtent {
+        UiItemExtent::of_quad(
+            self.transform,
+            self.rect.size(),
+            self.clip.as_ref(),
+            UiBatchGroup::Asset(self.material.untyped()),
+        )
+    }
+}
+
 /// A render-world resource that stores all material nodes in the scene.
 #[derive(Resource)]
 pub struct ExtractedUiMaterialNodes<M: UiMaterial> {
@@ -459,8 +472,8 @@ pub fn extract_ui_material_nodes<M: UiMaterial>(
             .entry(main_entity)
             .or_insert_with(|| (extracted_camera_entity, Default::default()))
             .1
-            .insert(
-                commands.spawn_empty().id(),
+            .insert_item(
+                &mut commands,
                 ExtractedUiMaterialNode {
                     stack_index: stack_index.0,
                     transform: transform.into(),
