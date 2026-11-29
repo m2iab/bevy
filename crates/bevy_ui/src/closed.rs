@@ -42,6 +42,12 @@
 //! The mark is on UI entities only (nodes, text spans, ghost nodes), each
 //! reached from the closed node through UI entities only.
 //!
+//! # A closed subtree that does not sleep
+//!
+//! [`KeepSubtreeAwake`] on a node keeps the mark off it and off everything
+//! beneath it: the scans go on visiting them whatever closes, while a closed
+//! node goes on stopping the walks. See its own documentation.
+//!
 //! Closing is settled in [`UiSystems::Prepare`](crate::UiSystems::Prepare):
 //! show or hide UI before it, as with any layout input.
 
@@ -57,7 +63,7 @@ use bevy_ecs::{
     lifecycle::{Insert, RemovedComponents},
     observer::On,
     prelude::{Component, ReflectComponent, ReflectResource, Resource},
-    query::{Changed, Has, Or, With, Without},
+    query::{Added, Changed, Has, Or, With, Without},
     system::{Commands, Local, Query, Res, ResMut, SystemParam},
     world::Ref,
 };
@@ -97,6 +103,33 @@ impl InClosedSubtree {
         self.sleep
     }
 }
+
+/// On a node that does not sleep, and nothing beneath which does: neither
+/// it nor anything beneath it is given [`InClosedSubtree`], whatever closes
+/// at it, above it or beneath it.
+///
+/// For a subtree that is closed and is still to be kept up as it changes: a
+/// hidden screen whose texts are to be measured, whose images are to be
+/// sized and which is to hold its target's scale the frame something of it
+/// changes, so that it can be laid out (by whoever lays it out) before it is
+/// shown. A closed node still stops the layout's walk, clipping and the
+/// stack beneath it; only the scans (see the [module docs](self)) are kept.
+///
+/// - Put on at run time, what sleeps beneath the node wakes that frame, and
+///   is caught up as an opening catches it up. Taken off, what is beneath a
+///   closed node sleeps from the next frame, as after a closing.
+/// - A node that carries it beneath nodes that sleep keeps them awake too,
+///   each node above it up to its root: what is propagated to a node (its
+///   target camera, the target's size and scale) comes down through those
+///   above it, and would be as stale as they are. Their other children sleep.
+/// - With [`SkipClosedSubtrees`] off nothing sleeps, and it changes nothing.
+///
+/// The name says what it does and to what: it is the subtree that is kept,
+/// and "awake" is the word of this module for what the scans visit.
+#[derive(Component, Debug, Default, Clone, Copy, PartialEq, Eq, Reflect)]
+#[component(storage = "SparseSet")]
+#[reflect(Component, Default, Debug, Clone, PartialEq)]
+pub struct KeepSubtreeAwake;
 
 /// How many sleeps begin between two counts of those that are not over.
 const SLEEPS_BETWEEN_COUNTS: u32 = 1024;
@@ -143,6 +176,9 @@ pub struct ClosedSubtreeChanges {
     pending: Vec<Entity>,
     /// Marked entities given a new parent since the last run.
     reparented: Vec<Entity>,
+    /// The entities above one that carries [`KeepSubtreeAwake`], each up to
+    /// its root: they are kept awake with it.
+    above_kept: EntityHashSet,
 }
 
 impl ClosedSubtreeChanges {
@@ -229,6 +265,9 @@ pub struct ClosedSubtreeInputs<'w, 's> {
     asleep: Query<'w, 's, (Entity, &'static InClosedSubtree)>,
     ui_entities: Query<'w, 's, (), UiEntity>,
     texts: Query<'w, 's, (), Or<(With<TextFont>, With<TextSpan>, With<InlineBox>)>>,
+    kept: Query<'w, 's, Entity, With<KeepSubtreeAwake>>,
+    newly_kept: Query<'w, 's, Entity, Added<KeepSubtreeAwake>>,
+    no_longer_kept: RemovedComponents<'w, 's, KeepSubtreeAwake>,
     settings: Res<'w, SkipClosedSubtrees>,
 }
 
@@ -292,6 +331,26 @@ impl ClosedSubtreeInputs<'_, '_> {
     /// The number of the sleep `entity` is in, if it sleeps.
     fn sleep_of(&self, entity: Entity) -> Option<u32> {
         self.asleep.get(entity).ok().map(|(_, mark)| mark.sleep)
+    }
+
+    /// Whether `entity` or something above it carries [`KeepSubtreeAwake`].
+    fn is_kept_awake(&self, entity: Entity) -> bool {
+        !self.kept.is_empty()
+            && core::iter::successors(Some(entity), |&at| self.parent(at))
+                .any(|at| self.kept.contains(at))
+    }
+
+    /// The entities above one that carries [`KeepSubtreeAwake`].
+    fn above_kept(&self) -> EntityHashSet {
+        let mut above = EntityHashSet::default();
+        for kept in &self.kept {
+            for at in core::iter::successors(self.parent(kept), |&at| self.parent(at)) {
+                if !above.insert(at) {
+                    break;
+                }
+            }
+        }
+        above
     }
 }
 
@@ -367,8 +426,20 @@ impl Run<'_, '_, '_> {
 
     /// Wakes what sleeps from `from` down (or beneath it only), and settles
     /// each node on the way: a node restyled in its sleep was not looked at.
-    /// Nothing wakes beneath a node that still closes.
-    fn wake_from(&mut self, inputs: &ClosedSubtreeInputs, from: Entity, inclusive: bool) {
+    /// Nothing wakes beneath a node that still closes, unless `from` is kept
+    /// awake: then nothing beneath it sleeps at all.
+    ///
+    /// With `walk_closed`, the closed nodes found are walked beneath once
+    /// more this frame: what woke is somewhere it was not, or beneath a node
+    /// that opened. Not when all that happened is that it is kept awake.
+    fn wake_from(
+        &mut self,
+        inputs: &ClosedSubtreeInputs,
+        from: Entity,
+        inclusive: bool,
+        walk_closed: bool,
+    ) {
+        let kept_awake = inputs.is_kept_awake(from);
         let mut stack: Vec<Entity> = if inclusive {
             vec![from]
         } else {
@@ -391,13 +462,18 @@ impl Run<'_, '_, '_> {
                 // A closed node beneath what woke may never have been walked
                 // closed (it closed while the other hid it): it and the
                 // closed nodes beneath it are walked once now.
-                self.changes.settling.insert(at);
-                let mut beneath: Vec<Entity> = inputs.children(at).collect();
-                while let Some(at) = beneath.pop() {
-                    if inputs.closed.contains(at) {
-                        self.changes.settling.insert(at);
+                if walk_closed {
+                    self.changes.settling.insert(at);
+                    let mut beneath: Vec<Entity> = inputs.children(at).collect();
+                    while let Some(at) = beneath.pop() {
+                        if inputs.closed.contains(at) {
+                            self.changes.settling.insert(at);
+                        }
+                        beneath.extend(inputs.children(at));
                     }
-                    beneath.extend(inputs.children(at));
+                }
+                if kept_awake {
+                    stack.extend(inputs.children(at));
                 }
             } else {
                 stack.extend(inputs.children(at));
@@ -407,32 +483,55 @@ impl Run<'_, '_, '_> {
 
     /// Marks what is beneath `from` and is not marked yet. What sleeps
     /// already is not looked beneath: whatever arrives there is marked on
-    /// its own.
+    /// its own. Nothing is marked beneath a node that is kept awake.
     fn mark_below(&mut self, inputs: &ClosedSubtreeInputs, from: Entity) {
+        if inputs.is_kept_awake(from) {
+            return;
+        }
         let mut stack: Vec<Entity> = inputs.children(from).collect();
         while let Some(at) = stack.pop() {
-            if self.mark(inputs, at) {
+            if self.mark(inputs, at) != Marking::Refused {
                 stack.extend(inputs.children(at));
             }
         }
     }
 
     /// Marks `entity`, unless it sleeps already, woke or arrived this frame
-    /// (the scans look at those first), or is no UI entity.
-    fn mark(&mut self, inputs: &ClosedSubtreeInputs, entity: Entity) -> bool {
+    /// (the scans look at those first), is no UI entity, or is kept awake.
+    /// The caller knows that nothing above `entity` keeps it awake.
+    fn mark(&mut self, inputs: &ClosedSubtreeInputs, entity: Entity) -> Marking {
         if !inputs.ui_entities.contains(entity)
             || inputs.asleep.contains(entity)
             || self.changes.woken.contains_key(&entity)
             || self.arrived.contains(&entity)
-            || !self.marked.insert(entity)
+            || inputs.kept.contains(entity)
         {
-            return false;
+            return Marking::Refused;
+        }
+        // Something beneath it is kept awake, and it with that: not what
+        // else is beneath it.
+        if self.changes.above_kept.contains(&entity) {
+            return Marking::Passed;
+        }
+        if !self.marked.insert(entity) {
+            return Marking::Refused;
         }
         self.commands
             .entity(entity)
             .try_insert((InClosedSubtree { sleep: self.sleep }, TextUnwatched));
-        true
+        Marking::Marked
     }
+}
+
+/// What [`Run::mark`] did with an entity.
+#[derive(PartialEq, Eq)]
+enum Marking {
+    /// Marked: what is beneath it is to be marked too.
+    Marked,
+    /// Not marked, but what is beneath it is to be looked at.
+    Passed,
+    /// Not marked, nor anything beneath it.
+    Refused,
 }
 
 /// Keeps [`ClosedSubtree`] on the nodes that close their subtrees and
@@ -453,6 +552,7 @@ pub fn update_closed_subtrees(
     let pending = core::mem::take(&mut changes.pending);
     let unparented: Vec<Entity> = inputs.unparented.read().collect();
     let unnoded: Vec<Entity> = inputs.unnoded.read().collect();
+    let no_longer_kept: Vec<Entity> = inputs.no_longer_kept.read().collect();
     let inputs = &inputs;
     let mut run = Run {
         sleep: changes.sleeps.begun,
@@ -502,7 +602,7 @@ pub fn update_closed_subtrees(
     for entity in reparented {
         if inputs.asleep.contains(entity) {
             woken_out_of_order = true;
-            run.wake_from(inputs, entity, true);
+            run.wake_from(inputs, entity, true, true);
             arrivals.push(entity);
             if inputs.nodes.contains(entity) {
                 moved_nodes.push(entity);
@@ -512,7 +612,7 @@ pub fn update_closed_subtrees(
     for &entity in &unparented {
         if inputs.asleep.contains(entity) {
             woken_out_of_order = true;
-            run.wake_from(inputs, entity, true);
+            run.wake_from(inputs, entity, true, true);
         }
     }
     for entity in unnoded {
@@ -522,7 +622,7 @@ pub fn update_closed_subtrees(
         for child in inputs.children(entity) {
             if inputs.asleep.contains(child) {
                 woken_out_of_order = true;
-                run.wake_from(inputs, child, true);
+                run.wake_from(inputs, child, true, true);
             }
         }
     }
@@ -540,6 +640,66 @@ pub fn update_closed_subtrees(
         }
         arrivals.push(entity);
     }
+    // What is kept awake ([`KeepSubtreeAwake`]). The nodes above one that
+    // carries it are kept awake with it: worked out again when one is put on
+    // or taken off, something has another parent, or skipping is turned on
+    // (nothing was worked out while it was off).
+    let mut pending_next: Vec<Entity> = Vec::new();
+    let kept_changed = !no_longer_kept.is_empty() || !inputs.newly_kept.is_empty();
+    if kept_changed
+        || ((!inputs.kept.is_empty() || !run.changes.above_kept.is_empty())
+            && !(arrivals.is_empty() && unparented.is_empty() && !inputs.settings.is_changed()))
+    {
+        let above_kept = inputs.above_kept();
+        for &entity in &above_kept {
+            if !run.changes.above_kept.contains(&entity)
+                && let Some(sleep) = inputs.sleep_of(entity)
+            {
+                woken_out_of_order = true;
+                run.wake(inputs, entity, sleep);
+                run.settle(inputs, entity, true);
+            }
+        }
+        // No longer above one: they sleep from the next run, if they are
+        // beneath a closed node.
+        pending_next.extend(
+            run.changes
+                .above_kept
+                .iter()
+                .filter(|entity| !above_kept.contains(*entity)),
+        );
+        run.changes.above_kept = above_kept;
+    }
+    // A node that came beneath a kept one brings what sleeps beneath it:
+    // it wakes.
+    for &entity in &arrivals {
+        if inputs.is_kept_awake(entity) {
+            woken_out_of_order = true;
+            run.wake_from(inputs, entity, false, false);
+        }
+    }
+    // Put on: what sleeps beneath it wakes, whatever closes beneath it.
+    for entity in &inputs.newly_kept {
+        woken_out_of_order = true;
+        run.wake_from(inputs, entity, true, false);
+    }
+    // Taken off: it and what is beneath it sleep from the next run, if a
+    // closed node is above them; and so does what is beneath each closed
+    // node beneath it.
+    for entity in no_longer_kept {
+        if !inputs.ui_entities.contains(entity) || inputs.kept.contains(entity) {
+            continue;
+        }
+        pending_next.push(entity);
+        let mut beneath: Vec<Entity> = inputs.children(entity).collect();
+        while let Some(at) = beneath.pop() {
+            if inputs.closed.contains(at) {
+                pending_next.push(at);
+            }
+            beneath.extend(inputs.children(at));
+        }
+    }
+
     candidates.extend(unparented);
     if inputs.settings.is_changed() {
         candidates.extend(inputs.all.iter());
@@ -569,7 +729,7 @@ pub fn update_closed_subtrees(
     // other hid it): `wake_from` has it walked once now.
     let opened: Vec<Entity> = run.changes.opened.iter().copied().collect();
     for entity in opened {
-        run.wake_from(inputs, entity, false);
+        run.wake_from(inputs, entity, false, true);
     }
 
     if woken_out_of_order {
@@ -587,8 +747,8 @@ pub fn update_closed_subtrees(
         run.changes.settling.extend(closed);
     }
     // And what arrived beneath a closed node sleeps from the next run on,
-    // when every scan has looked at it where it is.
-    let mut pending_next: Vec<Entity> = Vec::new();
+    // when every scan has looked at it where it is (unless it is kept awake,
+    // which that run finds).
     for entity in arrivals {
         if run.beneath_closed(inputs, entity) {
             run.arrived.insert(entity);
@@ -602,7 +762,10 @@ pub fn update_closed_subtrees(
         if run.closed_now(inputs, entity) {
             run.mark_below(inputs, entity);
         }
-        if run.beneath_closed(inputs, entity) && run.mark(inputs, entity) {
+        if run.beneath_closed(inputs, entity)
+            && !inputs.is_kept_awake(entity)
+            && run.mark(inputs, entity) != Marking::Refused
+        {
             run.mark_below(inputs, entity);
         }
     }
@@ -1124,8 +1287,8 @@ mod tests {
             prelude::*,
             widget::{ImageNodeSize, TextNodeFlags},
             CalculatedClip, ClosedSubtree, ClosedSubtreeChanges, ComputedStackIndex, ContentSize,
-            ExternalLayout, InClosedSubtree, SkipClosedSubtrees, UiClipAudit, UiPlugin, UiStack,
-            UiStackAudit, UiSystems,
+            ExternalLayout, InClosedSubtree, KeepSubtreeAwake, SkipClosedSubtrees, UiClipAudit,
+            UiPlugin, UiStack, UiStackAudit, UiSystems,
         };
         use bevy_a11y::AccessibilityNode;
         use bevy_app::{App, PostUpdate, TaskPoolPlugin};
@@ -2968,6 +3131,477 @@ mod tests {
             pair.skipping.world().resource::<UiClipAudit>().walked
         }
 
+        /// What the scans leave on a node: what [`KeepSubtreeAwake`] keeps
+        /// up beneath a closed node, where the walks (layout, clipping, the
+        /// stack) still stop.
+        fn scanned(world: &World, entity: Entity) -> String {
+            let e = world.entity(entity);
+            format!(
+                "{:?}",
+                (
+                    e.get::<EmSize>(),
+                    e.get::<ComputedUiTargetCamera>(),
+                    e.get::<ComputedUiRenderTargetInfo>(),
+                    e.get::<ImageNodeSize>(),
+                    e.get::<ComputedTextBlock>()
+                        .map(|block| (block.entities().len(), block.buffer().scale())),
+                )
+            )
+        }
+
+        /// A screen with a text in its cell, and that text.
+        fn deep_screen(pair: &mut Pair) -> (Screen, Entity) {
+            pair.each(|world| {
+                let s = screen(world, 0.);
+                let inner = world.spawn(Text::new("inner")).id();
+                world.entity_mut(s.cell).add_child(inner);
+                (s, inner)
+            })
+        }
+
+        /// [`KeepSubtreeAwake`] on a closed node, above one and beneath one:
+        /// nothing at or beneath it sleeps, nor the nodes above it, and the
+        /// scans keep all of them up as they change, the frame they change;
+        /// the closed node still stops the walks.
+        #[test]
+        fn a_subtree_kept_awake_is_scanned_as_it_changes_though_it_is_closed() {
+            // Which node closes (a hidden root, a collapsed panel, or both),
+            // which carries the mark, and whether what is beside the marked
+            // node's line to the root sleeps.
+            #[derive(Clone, Copy, Debug)]
+            enum At {
+                Root,
+                Panel,
+                Cell,
+            }
+            let cases = [
+                (true, false, At::Root, false),
+                (false, true, At::Panel, false),
+                (false, true, At::Root, false),
+                (true, true, At::Panel, false),
+                (true, false, At::Panel, false),
+                (true, false, At::Cell, true),
+                (false, true, At::Cell, true),
+            ];
+            for (hides, collapses, at, others_sleep) in cases {
+                let case = format!("{hides} {collapses} {at:?}");
+                let mut pair = Pair::new();
+                let (s, inner) = deep_screen(&mut pair);
+                let kept = match at {
+                    At::Root => s.root,
+                    At::Panel => s.panel,
+                    At::Cell => s.cell,
+                };
+                pair.each(|world| {
+                    world.entity_mut(kept).insert(KeepSubtreeAwake);
+                });
+                pair.update();
+                pair.each(|world| {
+                    if hides {
+                        hide(world, s.root);
+                    }
+                    if collapses {
+                        collapse(world, s.panel);
+                    }
+                });
+                for _ in 0..4 {
+                    pair.update();
+                }
+                let world = pair.skipping.world();
+                let closed = if hides { s.root } else { s.panel };
+                assert!(world.get::<ClosedSubtree>(closed).is_some(), "{case}");
+                // The marked node, what is beneath it and what is above it.
+                for entity in [s.panel, s.cell, inner] {
+                    assert!(!sleeps(world, entity), "{case}: {entity}");
+                }
+                for entity in [s.label, s.span, s.icon] {
+                    assert_eq!(sleeps(world, entity), others_sleep, "{case}: {entity}");
+                }
+                // A node that arrives beneath it does not sleep either.
+                let arrival = pair.each(|world| {
+                    let arrival = world.spawn(Text::new("arrival")).id();
+                    world.entity_mut(s.cell).add_child(arrival);
+                    arrival
+                });
+                pair.update();
+                pair.update();
+                pair.update();
+                assert!(!sleeps(pair.skipping.world(), arrival), "{case}");
+
+                // It changes while it is closed: a text, a font, an image,
+                // its target's scale.
+                let before = pair.skipping.world().get::<ComputedNode>(s.cell).cloned();
+                let measured = [inner, arrival]
+                    .map(|text| written::<ContentSize>(pair.skipping.world(), text));
+                pair.each(|world| {
+                    world.get_mut::<Text>(inner).unwrap().0 = "written while closed".into();
+                    world.get_mut::<TextFont>(inner).unwrap().font_size = FontSize::Px(33.);
+                    let larger = image(world, 32);
+                    world.get_mut::<ImageNode>(s.icon).unwrap().image = larger;
+                    world.resource_mut::<UiScale>().0 = 2.;
+                    world.get_mut::<Node>(s.cell).unwrap().width = Val::Px(77.);
+                });
+                pair.update();
+                let (skipping, reference) = (pair.skipping.world(), pair.reference.world());
+                for entity in [s.panel, s.cell, inner, arrival] {
+                    assert_eq!(
+                        scanned(skipping, entity),
+                        scanned(reference, entity),
+                        "{case}: {entity}"
+                    );
+                }
+                assert_ne!(
+                    written::<ContentSize>(skipping, inner),
+                    measured[0],
+                    "{case}"
+                );
+                assert_eq!(skipping.get::<EmSize>(inner).unwrap().0, 33., "{case}");
+                if others_sleep {
+                    // What sleeps beside it was not kept up.
+                    assert_ne!(
+                        scanned(skipping, s.icon),
+                        scanned(reference, s.icon),
+                        "{case}"
+                    );
+                } else {
+                    assert_eq!(
+                        scanned(skipping, s.icon),
+                        scanned(reference, s.icon),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        scanned(skipping, s.label),
+                        scanned(reference, s.label),
+                        "{case}"
+                    );
+                }
+                // The walks stopped at the closed node all the same: the
+                // cell is not laid out again, nor stacked.
+                if hides {
+                    assert_eq!(
+                        skipping.get::<ComputedNode>(s.cell).cloned(),
+                        before,
+                        "{case}"
+                    );
+                    assert_ne!(
+                        reference.get::<ComputedNode>(s.cell).cloned(),
+                        before,
+                        "{case}"
+                    );
+                }
+                assert!(
+                    !skipping.resource::<UiStack>().uinodes.contains(&inner),
+                    "{case}"
+                );
+
+                pair.each(|world| {
+                    show(world, s.root);
+                    expand(world, s.panel);
+                });
+                pair.update();
+                pair.same(&format!("opening ({case})"));
+            }
+        }
+
+        /// [`KeepSubtreeAwake`] put on at run time wakes what sleeps beneath
+        /// it that frame, caught up as an opening catches it up; taken off,
+        /// it sleeps a frame later, as after a closing.
+        #[test]
+        fn a_subtree_wakes_when_it_is_kept_awake_and_sleeps_again_when_it_is_not() {
+            // On the closed node itself, above it, and beneath it.
+            for (hides, collapses, on_root) in [
+                (true, false, true),
+                (false, true, true),
+                (true, true, true),
+                (true, false, false),
+            ] {
+                let case = format!("{hides} {collapses} {on_root}");
+                let mut pair = Pair::new();
+                let (s, inner) = deep_screen(&mut pair);
+                pair.update();
+                pair.each(|world| {
+                    if hides {
+                        hide(world, s.root);
+                    }
+                    if collapses {
+                        collapse(world, s.panel);
+                    }
+                });
+                for _ in 0..4 {
+                    pair.update();
+                }
+                let beneath = [s.label, s.span, s.icon, s.cell, inner];
+                for entity in beneath {
+                    assert!(sleeps(pair.skipping.world(), entity), "{case}: {entity}");
+                }
+                // Written in its sleep, and resized by the layout's inputs.
+                let measured = [inner, s.label]
+                    .map(|text| written::<ContentSize>(pair.skipping.world(), text));
+                let laid_out = pair.skipping.world().get::<ComputedNode>(s.cell).cloned();
+                pair.each(|world| {
+                    world.get_mut::<Text>(inner).unwrap().0 = "written in its sleep".into();
+                    world.get_mut::<TextFont>(inner).unwrap().font_size = FontSize::Px(33.);
+                    world.get_mut::<Node>(s.cell).unwrap().width = Val::Px(77.);
+                });
+                pair.update();
+                assert_eq!(
+                    written::<ContentSize>(pair.skipping.world(), inner),
+                    measured[0]
+                );
+
+                let kept = if on_root { s.root } else { s.cell };
+                pair.each(|world| {
+                    world.entity_mut(kept).insert(KeepSubtreeAwake);
+                });
+                pair.update();
+                let (skipping, reference) = (pair.skipping.world(), pair.reference.world());
+                // What is beneath it woke, and what is above it; beside it,
+                // nothing did.
+                for entity in [s.cell, inner] {
+                    assert!(
+                        !sleeps(skipping, entity) && woke(skipping, entity),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        scanned(skipping, entity),
+                        scanned(reference, entity),
+                        "{case}"
+                    );
+                }
+                assert!(!sleeps(skipping, s.panel), "{case}");
+                assert_eq!(sleeps(skipping, s.label), !on_root, "{case}");
+                // Caught up as an opening catches up: what was written is
+                // measured, what was not is not.
+                assert_ne!(
+                    written::<ContentSize>(skipping, inner),
+                    measured[0],
+                    "{case}"
+                );
+                assert_eq!(
+                    written::<ContentSize>(skipping, s.label),
+                    measured[1],
+                    "{case}"
+                );
+                // And nothing was walked for it: the closed node is closed.
+                if hides {
+                    assert_eq!(
+                        skipping.get::<ComputedNode>(s.cell).cloned(),
+                        laid_out,
+                        "{case}"
+                    );
+                }
+                pair.update();
+                assert!(pair
+                    .skipping
+                    .world()
+                    .resource::<ClosedSubtreeChanges>()
+                    .none_woke());
+
+                // Taken off: awake for the frame, asleep from the next.
+                pair.each(|world| {
+                    world.entity_mut(kept).remove::<KeepSubtreeAwake>();
+                });
+                pair.update();
+                for entity in [s.panel, s.cell, inner] {
+                    let sleeps_already = sleeps(pair.skipping.world(), entity);
+                    assert!(
+                        !sleeps_already || entity == s.panel && hides && on_root,
+                        "{case}"
+                    );
+                }
+                assert!(!sleeps(pair.skipping.world(), inner), "{case}");
+                pair.update();
+                for entity in beneath {
+                    assert!(sleeps(pair.skipping.world(), entity), "{case}: {entity}");
+                }
+                assert_eq!(sleeps(pair.skipping.world(), s.panel), hides, "{case}");
+                let measured = written::<ContentSize>(pair.skipping.world(), inner);
+                pair.each(|world| world.get_mut::<Text>(inner).unwrap().0 = "again".into());
+                pair.update();
+                assert_eq!(
+                    written::<ContentSize>(pair.skipping.world(), inner),
+                    measured
+                );
+
+                pair.each(|world| {
+                    show(world, s.root);
+                    expand(world, s.panel);
+                });
+                pair.update();
+                pair.same(&format!("opening ({case})"));
+            }
+        }
+
+        /// One [`KeepSubtreeAwake`] beneath another; one that is moved with
+        /// its node, and one that goes with its node.
+        #[test]
+        fn what_is_kept_awake_follows_the_nodes_that_say_so() {
+            let mut pair = Pair::new();
+            let (s, inner) = deep_screen(&mut pair);
+            let other = closed_screen(&mut pair, false);
+            pair.each(|world| {
+                world.entity_mut(s.root).insert(KeepSubtreeAwake);
+                world.entity_mut(s.cell).insert(KeepSubtreeAwake);
+                hide(world, s.root);
+            });
+            for _ in 0..3 {
+                pair.update();
+            }
+            let asleep = |pair: &Pair, entities: &[Entity]| -> Vec<bool> {
+                entities
+                    .iter()
+                    .map(|&entity| sleeps(pair.skipping.world(), entity))
+                    .collect()
+            };
+            let nodes = [s.panel, s.label, s.icon, s.cell, inner];
+            assert_eq!(asleep(&pair, &nodes), [false; 5]);
+
+            // The one beneath taken off: the one above still keeps it.
+            pair.each(|world| {
+                world.entity_mut(s.cell).remove::<KeepSubtreeAwake>();
+            });
+            for _ in 0..3 {
+                pair.update();
+            }
+            assert_eq!(asleep(&pair, &nodes), [false; 5]);
+
+            // The one above taken off, the one beneath put back: the cell,
+            // what is beneath it and what is above it.
+            pair.each(|world| {
+                world.entity_mut(s.cell).insert(KeepSubtreeAwake);
+                world.entity_mut(s.root).remove::<KeepSubtreeAwake>();
+            });
+            for _ in 0..3 {
+                pair.update();
+            }
+            assert_eq!(asleep(&pair, &nodes), [false, true, true, false, false]);
+
+            // The cell is moved beneath a node that sleeps: that node and
+            // those above it wake, and the ones it left sleep.
+            assert!(sleeps(pair.skipping.world(), other.panel));
+            pair.each(|world| {
+                world.entity_mut(other.panel).add_child(s.cell);
+            });
+            pair.update();
+            let world = pair.skipping.world();
+            assert!(!sleeps(world, other.panel) && woke(world, other.panel));
+            assert!(sleeps(world, other.label));
+            pair.update();
+            pair.update();
+            assert_eq!(asleep(&pair, &nodes), [true, true, true, false, false]);
+            assert_eq!(
+                scanned(pair.skipping.world(), inner),
+                scanned(pair.reference.world(), inner)
+            );
+
+            // The cell is despawned: nothing is kept awake any more.
+            pair.each(|world| world.entity_mut(s.cell).despawn());
+            pair.update();
+            pair.update();
+            pair.update();
+            assert!(sleeps(pair.skipping.world(), other.panel));
+            pair.each(|world| {
+                show(world, s.root);
+                show(world, other.root);
+            });
+            pair.update();
+            pair.same("opening");
+        }
+
+        /// A closed node moved beneath a node that is kept awake brings what
+        /// sleeps beneath it: it wakes that frame, caught up.
+        #[test]
+        fn what_sleeps_beneath_a_node_moved_beneath_a_kept_one_wakes() {
+            let mut pair = Pair::new();
+            let (s, inner) = deep_screen(&mut pair);
+            let kept = pair.each(|world| screen(world, 0.));
+            pair.update();
+            pair.each(|world| {
+                collapse(world, s.cell);
+                world.entity_mut(kept.root).insert(KeepSubtreeAwake);
+                hide(world, kept.root);
+            });
+            for _ in 0..3 {
+                pair.update();
+            }
+            assert!(sleeps(pair.skipping.world(), inner));
+            let measured = written::<ContentSize>(pair.skipping.world(), inner);
+            pair.each(|world| {
+                world.get_mut::<Text>(inner).unwrap().0 = "written in its sleep".into();
+            });
+            pair.update();
+            assert_eq!(
+                written::<ContentSize>(pair.skipping.world(), inner),
+                measured
+            );
+
+            pair.each(|world| {
+                world.entity_mut(kept.panel).add_child(s.cell);
+            });
+            pair.update();
+            let world = pair.skipping.world();
+            assert!(!sleeps(world, inner) && woke(world, inner));
+            assert_ne!(written::<ContentSize>(world, inner), measured);
+            assert_eq!(
+                scanned(world, inner),
+                scanned(pair.reference.world(), inner)
+            );
+            for _ in 0..3 {
+                pair.update();
+            }
+            assert!(!sleeps(pair.skipping.world(), inner));
+        }
+
+        /// With [`SkipClosedSubtrees`] off nothing sleeps, and
+        /// [`KeepSubtreeAwake`] changes nothing.
+        #[test]
+        fn keeping_awake_changes_nothing_with_skipping_off() {
+            let mut pair = Pair::new();
+            pair.skipping
+                .world_mut()
+                .resource_mut::<SkipClosedSubtrees>()
+                .0 = false;
+            let (s, inner) = deep_screen(&mut pair);
+            pair.each(|world| {
+                world.entity_mut(s.cell).insert(KeepSubtreeAwake);
+                hide(world, s.root);
+            });
+            for step in 0..4 {
+                if step == 2 {
+                    pair.each(|world| {
+                        world.entity_mut(s.cell).remove::<KeepSubtreeAwake>();
+                        world.get_mut::<Text>(inner).unwrap().0 = "written".into();
+                    });
+                }
+                pair.update();
+                pair.same("with skipping off");
+                let world = pair.skipping.world_mut();
+                assert_eq!(
+                    world
+                        .query_filtered::<(), Or<(With<InClosedSubtree>, With<ClosedSubtree>)>>()
+                        .iter(world)
+                        .count(),
+                    0
+                );
+            }
+            // Turned on with the mark already on a node: that node's line is
+            // kept.
+            pair.each(|world| {
+                world.entity_mut(s.cell).insert(KeepSubtreeAwake);
+            });
+            pair.update();
+            pair.skipping
+                .world_mut()
+                .resource_mut::<SkipClosedSubtrees>()
+                .0 = true;
+            for _ in 0..3 {
+                pair.update();
+            }
+            let world = pair.skipping.world();
+            assert!(!sleeps(world, s.panel) && !sleeps(world, inner));
+            assert!(sleeps(world, s.label));
+        }
+
         /// Everything at once: two apps, one skipping and one not, are given
         /// the same long run of closings, openings, edits, moves, spawns and
         /// despawns. What is displayed is the same in both after every
@@ -3007,7 +3641,7 @@ mod tests {
                 let own_z = next(screens.len());
                 let s = screens[own_z];
                 let own_z = own_z as i32 + 1;
-                let kind = next(22);
+                let kind = next(25);
                 let value = next(1000);
                 let to = screens[next(screens.len())];
                 let victim =
@@ -3085,6 +3719,16 @@ mod tests {
                             let scale_factor = 1. + (value % 3) as f32;
                             *world.get_mut::<Camera>(other_camera).unwrap() = camera(scale_factor);
                         }
+                        21..=23 => {
+                            // Kept awake, or no longer: a root, a panel
+                            // or a cell.
+                            let at = [s.root, s.panel, s.cell][kind - 21];
+                            if world.get::<KeepSubtreeAwake>(at).is_some() {
+                                world.entity_mut(at).remove::<KeepSubtreeAwake>();
+                            } else {
+                                world.entity_mut(at).insert(KeepSubtreeAwake);
+                            }
+                        }
                         17 => {
                             // A spawned text to another screen's panel.
                             if let Some(victim) = victim {
@@ -3130,6 +3774,28 @@ mod tests {
                 }
                 pair.update();
                 pair.same_displayed(&format!("step {step} of {first} (kind {kind})"));
+                // What is kept awake is what the scans leave it, closed or
+                // not.
+                let world = pair.skipping.world_mut();
+                let nodes: Vec<Entity> = world
+                    .query_filtered::<Entity, With<Node>>()
+                    .iter(world)
+                    .collect();
+                for entity in nodes {
+                    let world = pair.skipping.world();
+                    let kept = core::iter::successors(Some(entity), |&at| {
+                        world.get::<ChildOf>(at).map(ChildOf::parent)
+                    })
+                    .any(|at| world.get::<KeepSubtreeAwake>(at).is_some());
+                    if kept {
+                        assert!(!sleeps(world, entity), "{entity} at step {step} of {first}");
+                        assert_eq!(
+                            scanned(world, entity),
+                            scanned(pair.reference.world(), entity),
+                            "{entity} at step {step} of {first} (kind {kind})"
+                        );
+                    }
+                }
 
                 if step % 25 == 24 {
                     // Everything open: nothing may be left of having slept.

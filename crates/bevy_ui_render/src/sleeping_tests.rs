@@ -31,7 +31,7 @@ use bevy_ui::{
     update_closed_subtrees,
     widget::{NodeImageMode, Text},
     BackgroundGradient, ClosedSubtreeChanges, ComputedUiRenderTargetInfo, ComputedUiTargetCamera,
-    InClosedSubtree, IsDefaultUiCamera, LinearGradient, SkipClosedSubtrees,
+    InClosedSubtree, IsDefaultUiCamera, KeepSubtreeAwake, LinearGradient, SkipClosedSubtrees,
 };
 use bevy_utils::default;
 
@@ -361,4 +361,53 @@ fn what_sleeps_is_not_scanned_and_is_extracted_afresh_when_it_wakes() {
     assert_eq!(skipping.slice_color(s.cell), Some(BLUE.to_linear()));
     skipping.frame();
     assert!(!skipping.changed(s.cell) && !skipping.changed(s.label));
+}
+
+/// A hidden screen kept awake (`KeepSubtreeAwake`) is scanned by the
+/// extraction as it changes, as a screen that never slept is; and when the
+/// mark comes off, it is left out again.
+#[test]
+fn what_is_kept_awake_is_scanned_though_it_is_closed() {
+    let mut skipping = Rig::new(true);
+    let mut reference = Rig::new(false);
+    let s = screen(skipping.app.world_mut());
+    assert_eq!(s.cell, screen(reference.app.world_mut()).cell);
+    each([&mut skipping, &mut reference], &|world| {
+        world.entity_mut(s.root).insert(KeepSubtreeAwake);
+        set_shown(world, s, true, false);
+    });
+    each([&mut skipping, &mut reference], &|world| {
+        set_shown(world, s, false, false);
+    });
+    for _ in 0..3 {
+        each([&mut skipping, &mut reference], &|_| {});
+    }
+    assert!(skipping
+        .app
+        .world()
+        .get::<InClosedSubtree>(s.cell)
+        .is_none());
+    assert!(!skipping.changed(s.cell) && !reference.changed(s.cell));
+
+    each([&mut skipping, &mut reference], &|world| {
+        *world.get_mut::<BackgroundColor>(s.cell).unwrap() = BackgroundColor(BLUE);
+        world.entity_mut(s.span).insert(TextColor(BLUE));
+    });
+    for rig in [&skipping, &reference] {
+        assert!(rig.changed(s.cell) && rig.changed(s.label));
+    }
+
+    each([&mut skipping, &mut reference], &|world| {
+        world.entity_mut(s.root).remove::<KeepSubtreeAwake>();
+    });
+    each([&mut skipping, &mut reference], &|_| {});
+    assert!(skipping
+        .app
+        .world()
+        .get::<InClosedSubtree>(s.cell)
+        .is_some());
+    each([&mut skipping, &mut reference], &|world| {
+        *world.get_mut::<BackgroundColor>(s.cell).unwrap() = BackgroundColor(RED);
+    });
+    assert!(!skipping.changed(s.cell) && reference.changed(s.cell));
 }

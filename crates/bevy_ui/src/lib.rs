@@ -32,7 +32,7 @@ pub use accessibility::AccessibilityUiSystems;
 mod closed;
 pub use closed::{
     repropagate_woken, update_closed_subtrees, ClosedSubtree, ClosedSubtreeChanges,
-    ClosedSubtreeInputs, InClosedSubtree, SkipClosedSubtrees, SleepLooks, Slept,
+    ClosedSubtreeInputs, InClosedSubtree, KeepSubtreeAwake, SkipClosedSubtrees, SleepLooks, Slept,
 };
 // This module is not re-exported, but is instead made public.
 // This is intended to discourage accidental use of the experimental API.
